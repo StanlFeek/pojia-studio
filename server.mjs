@@ -1041,7 +1041,7 @@ async function statePayload() {
     devEnv: dev,
     meta: {
       tool: "POJIA-STUDIO",
-      version: "1.1.0",
+      version: "1.1.1",
       port: PORT,
       dshHome: DSH_HOME,
       sectionsDir: SEC_DIR,

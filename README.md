@@ -11,7 +11,7 @@
 
 ## 下载（Windows，单文件桌面程序）
 
-到 [Releases](https://github.com/StanlFeek/pojia-studio/releases) 下载 **`POJIA-STUDIO-1.1.0.exe`**（29 MB）：
+到 [Releases](https://github.com/StanlFeek/pojia-studio/releases) 下载 **`POJIA-STUDIO-1.1.1.exe`**（29 MB）：
 
 一个 exe 自带全部资源，首次运行把 Node 运行时与界面解到 exe 同目录 `app\`（该目录不可写时落 `%LOCALAPPDATA%\POJIA-STUDIO\app`）。以后再启动就直接复用，秒开。
 
@@ -211,6 +211,17 @@ pojia-studio/
 ```
 
 > `payloads/` 里的文件名刻意不叫 `claude.md` / `AGENTS.md` —— 否则会被 DSH 当目录级指令自动注入。
+
+## 打不开：提示「无法写入缓存」
+
+v1.1.1 起不会再因为写不进缓存而打不开。数据目录（缓存、日志、WebView2 配置）按这个顺序自己找：
+
+1. `%LOCALAPPDATA%\POJIA-STUDIO`
+2. `%USERPROFILE%\AppData\LocalLow\POJIA-STUDIO`（低权限沙箱里唯一可写的位置）
+3. `%TEMP%\POJIA-STUDIO`
+4. 程序同级的 `pojia-data`
+
+`payload.cab` 单独也走一遍同样的候选：某个位置被占用、被杀软拦住、磁盘满，会自动换下一个。全都不行时对话框会把**每个试过的路径和错误码**列出来。
 
 ## 打不开：提示「内嵌内核初始化失败（WebView2）」
 

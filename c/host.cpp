@@ -39,8 +39,8 @@
 #define IDI_APP       101
 #define APP_TITLE     "POJIA STUDIO"
 #define APP_ID        "POJIA-STUDIO"
-#define APP_VER "1.1.0"
-#define APP_BUILD 31
+#define APP_VER "1.1.1"
+#define APP_BUILD 32
 #define APP_PUB       "StanlFeek"
 #define APP_URL       "https://github.com/StanlFeek/pojia-studio"
 #define GROUP_ID      "1053023889"
@@ -203,6 +203,48 @@ static bool write_file(const char *p, const char *data, DWORD len)
 
 /* ---------------- 路径 ---------------- */
 
+/* 目录可写性探测：能建目录、能落一个临时文件，才算真可写 */
+static bool probe_writable_dir(const char *dir)
+{
+    if (!dir || !*dir) return false;
+    if (!mkdirs(dir)) return false;
+    char probe[MAX_PATH];
+    joinp(probe, sizeof(probe), dir, ".wtest");
+    HANDLE h = CreateFileA(probe, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    DeleteFileA(probe);
+    return true;
+}
+
+/* 数据目录按「本地 → 低完整性可写区 → 临时 → exe 同级」依次试，
+   低权限沙箱里 %LOCALAPPDATA% 会被拒，必须能自己换地方，否则连缓存都写不进去 */
+static void pick_state_dir(const char *exeDir)
+{
+    char cand[MAX_PATH];
+    const char *loc = getenv("LOCALAPPDATA");
+    const char *prof = getenv("USERPROFILE");
+    const char *tmp = getenv("TEMP");
+    if (!tmp || !*tmp) tmp = getenv("TMP");
+
+    if (loc && *loc) {
+        snprintf(cand, sizeof(cand), "%s\\" APP_ID, loc);
+        if (probe_writable_dir(cand)) { snprintf(g_stateDir, sizeof(g_stateDir), "%s", cand); return; }
+    }
+    if (prof && *prof) {
+        snprintf(cand, sizeof(cand), "%s\\AppData\\LocalLow\\" APP_ID, prof);
+        if (probe_writable_dir(cand)) { snprintf(g_stateDir, sizeof(g_stateDir), "%s", cand); return; }
+    }
+    if (tmp && *tmp) {
+        snprintf(cand, sizeof(cand), "%s\\" APP_ID, tmp);
+        if (probe_writable_dir(cand)) { snprintf(g_stateDir, sizeof(g_stateDir), "%s", cand); return; }
+    }
+    snprintf(cand, sizeof(cand), "%s\\pojia-data", exeDir);
+    if (probe_writable_dir(cand)) { snprintf(g_stateDir, sizeof(g_stateDir), "%s", cand); return; }
+    if (loc && *loc) snprintf(g_stateDir, sizeof(g_stateDir), "%s\\" APP_ID, loc);
+    else snprintf(g_stateDir, sizeof(g_stateDir), "%s\\pojia-data", exeDir);
+}
+
 static void init_paths()
 {
     DWORD n = GetModuleFileNameA(NULL, g_exePath, sizeof(g_exePath));
@@ -221,7 +263,7 @@ static void init_paths()
     if (installed) snprintf(g_installDir, sizeof(g_installDir), "%s", g_exeDir);
     else snprintf(g_installDir, sizeof(g_installDir), "%s\\Programs\\" APP_ID, local);
 
-    snprintf(g_stateDir, sizeof(g_stateDir), "%s\\" APP_ID, local);
+    pick_state_dir(g_exeDir);
     if (installed) {
         joinp(g_appDir, sizeof(g_appDir), g_installDir, "app");
     } else {
@@ -232,6 +274,7 @@ static void init_paths()
         if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); DeleteFileA(probe); portable_ok = true; }
         if (portable_ok) joinp(g_appDir, sizeof(g_appDir), g_exeDir, "app");
         else snprintf(g_appDir, sizeof(g_appDir), "%s\\app", g_stateDir);
+        if (!portable_ok) wvlog("exe 目录不可写，app 落到 %s", u8(g_appDir));
     }
 }
 
@@ -288,18 +331,42 @@ static bool extract_payload(const char *targetIn, char *err, size_t errcap)
     void *data = hg ? LockResource(hg) : NULL;
     if (!data || !sz) { snprintf(err, errcap, "安装包损坏：资源为空"); return false; }
 
+    /* 缓存目录也要能换地方：低权限沙箱、被杀软锁文件、磁盘满，任何一种都不该让程序打不开 */
     char cabDir[MAX_PATH], cabPath[MAX_PATH];
-    snprintf(cabDir, sizeof(cabDir), "%s\\cache", g_stateDir);
-    if (!mkdirs(cabDir)) { snprintf(err, errcap, "无法创建缓存目录：%s", cabDir); return false; }
-    joinp(cabPath, sizeof(cabPath), cabDir, "payload.cab");
-
-    if (file_size(cabPath) != (long)sz) {
+    char tried[MAX_PATH * 2];
+    tried[0] = 0;
+    bool got_cab = false;
+    const char *loc2 = getenv("LOCALAPPDATA");
+    const char *prof2 = getenv("USERPROFILE");
+    const char *tmp2 = getenv("TEMP");
+    if (!tmp2 || !*tmp2) tmp2 = getenv("TMP");
+    for (int pass = 0; pass < 4 && !got_cab; pass++) {
+        cabDir[0] = 0;
+        if (pass == 0) snprintf(cabDir, sizeof(cabDir), "%s\\cache", g_stateDir);
+        else if (pass == 1 && prof2 && *prof2) snprintf(cabDir, sizeof(cabDir), "%s\\AppData\\LocalLow\\" APP_ID "\\cache", prof2);
+        else if (pass == 2 && tmp2 && *tmp2) snprintf(cabDir, sizeof(cabDir), "%s\\" APP_ID "\\cache", tmp2);
+        else if (pass == 3) snprintf(cabDir, sizeof(cabDir), "%s\\pojia-cache", g_exeDir);
+        if (!cabDir[0]) continue;
+        if (!mkdirs(cabDir)) { continue; }
+        joinp(cabPath, sizeof(cabPath), cabDir, "payload.cab");
+        if (file_size(cabPath) == (long)sz) { got_cab = true; break; }
         HANDLE h = CreateFileA(cabPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (h == INVALID_HANDLE_VALUE) { snprintf(err, errcap, "无法写入缓存：%s", cabPath); return false; }
+        if (h == INVALID_HANDLE_VALUE) {
+            size_t tl = strlen(tried);
+            snprintf(tried + tl, sizeof(tried) - tl, "%s%s(错误 %lu)", tl ? "；" : "", cabDir, GetLastError());
+            continue;
+        }
         bool ok = write_all(h, (const char *)data, sz);
         CloseHandle(h);
-        if (!ok) { snprintf(err, errcap, "写入缓存失败（磁盘空间不足？）"); return false; }
+        if (ok && file_size(cabPath) == (long)sz) { got_cab = true; break; }
+        size_t tl2 = strlen(tried);
+        snprintf(tried + tl2, sizeof(tried) - tl2, "%s%s(写入不完整)", tl2 ? "；" : "", cabDir);
     }
+    if (!got_cab) {
+        snprintf(err, errcap, "无法写入缓存，试过：%s。可把程序放到桌面或下载目录再运行。", tried[0] ? tried : "所有候选目录");
+        return false;
+    }
+    wvlog("cache=%s", u8(cabPath));
 
     /* expand.exe 不会覆盖已存在的文件，退出码 1（"已有同名文件"）会让升级直接失败。
        所以解包前先清掉目标目录；清不掉（占用/只读）时再退回原地解包。 */
