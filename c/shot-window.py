@@ -14,6 +14,7 @@ class RECT(ctypes.Structure):
 
 def find(title_part):
     found = []
+    exact = []
 
     @ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
     def cb(hwnd, _):
@@ -21,12 +22,15 @@ def find(title_part):
         if n:
             buf = ctypes.create_unicode_buffer(n + 1)
             user32.GetWindowTextW(hwnd, buf, n + 1)
-            if title_part in buf.value and user32.IsWindowVisible(hwnd):
-                found.append((hwnd, buf.value))
+            if user32.IsWindowVisible(hwnd):
+                if buf.value == title_part:
+                    exact.append((hwnd, buf.value))
+                elif title_part in buf.value:
+                    found.append((hwnd, buf.value))
         return True
 
     user32.EnumWindows(cb, 0)
-    return found
+    return exact + found
 
 
 def shot(hwnd, path):

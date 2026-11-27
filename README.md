@@ -15,19 +15,25 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `POJIA-STUDIO-Setup-1.0.0.exe` | 安装包：装到 `%LOCALAPPDATA%\Programs\POJIA-STUDIO`，建桌面与开始菜单快捷方式，控制面板可卸载（卸载命令 `POJIA-STUDIO.exe --uninstall`） |
-| `POJIA-STUDIO-1.0.0.exe` | 免安装单文件：双击即用，首次运行把运行时解到 exe 同目录 `app\`（不可写则落 `%LOCALAPPDATA%\POJIA-STUDIO`） |
-| `POJIA-STUDIO-1.0.0-portable.zip` | 免安装压缩包（同上，带使用说明） |
+| `POJIA-STUDIO-Setup-1.0.2-x64.exe` | 安装包（真正的 NSIS + MUI2 向导，54.5 MB）：四页向导 → 安装选项 / 选定安装位置 / 正在安装 / 正在完成；装到 `%LOCALAPPDATA%\Programs\POJIA-STUDIO`，桌面与开始菜单快捷方式，控制面板可卸载（`Uninstall.exe /S` 静默） |
+| `POJIA-STUDIO-1.0.2.exe` | 免安装单文件：双击即用，首次运行把运行时解到 exe 同目录 `app\`（不可写则落 `%LOCALAPPDATA%\POJIA-STUDIO`） |
+| `POJIA-STUDIO-1.0.2-portable.zip` | 免安装压缩包（同上，带使用说明） |
 
 双击后是一个**原生 Windows 窗口**（Win32 + 内嵌 WebView2），不是浏览器页面：没有地址栏、任务栏独立图标、右上角自绘的最小化/最大化/关闭，顶栏可拖动。程序内部起一个只监听 `127.0.0.1:7799` 的本地服务，界面资源与 Node 运行时都打包在 exe 里，不联网、不装依赖。
 
-自己编译（需要 MinGW-w64 g++ 16、`makecab`、WebView2 SDK 到 `C:\Users\Public\pojia-build\wv2\pkg`）：
+安装包是**免提权的按用户安装**：默认 `%LOCALAPPDATA%\Programs\POJIA-STUDIO`，选「为所有用户安装」时自动 `runas` 提权并装到 `%ProgramFiles%\POJIA-STUDIO`；卸载默认保留 `%LOCALAPPDATA%\POJIA-STUDIO` 里的配置与备份，卸载器会问一次是否一起删。
+
+自己编译（需要 MinGW-w64 g++ 16、`makecab`、WebView2 SDK 到 `C:\Users\Public\pojia-build\wv2\pkg`；打安装包还需要 NSIS，见下）：
 
 ```powershell
 cd c
-.\build.ps1              # 出 build\*.exe 与 dist\POJIA-STUDIO-1.0.0-portable.zip
-.\build.ps1 -SkipCab     # 只改 host.cpp 时复用旧 CAB，快
+.\build.ps1                    # 出 build\POJIA-STUDIO.exe 与 dist\POJIA-STUDIO-<ver>-portable.zip
+.\build.ps1 -SkipCab           # 只改 host.cpp 时复用旧 CAB，快
+.\build-nsis.ps1               # 出 dist\POJIA-STUDIO-Setup-<ver>-x64.exe（真 NSIS）
+.\build-nsis.ps1 -SkipBuild    # 复用已编好的 exe，只重打安装包
 ```
+
+NSIS 用的是 electron-builder 自带的那份（3.0.4.1），解到 `C:\Users\Public\nsis-dl\ext`，`makensis.exe` 在 `Bin\` 下；脚本通过 `$NsisDir` 找它。
 
 ## 启动（源码方式）
 

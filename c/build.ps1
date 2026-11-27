@@ -1,10 +1,12 @@
-# POJIA STUDIO · 打包脚本（原生桌面版）
+﻿# POJIA STUDIO · 打包脚本（原生桌面版）
 # 产出：
 #   build\POJIA-STUDIO.exe               桌面程序（Win32 + 内嵌 WebView2，单文件，内含 node 与界面资源）
-#   build\POJIA-STUDIO-Setup-1.0.0.exe   安装包
-#   dist\POJIA-STUDIO-1.0.0-portable.zip 免安装压缩包
+#   build\POJIA-STUDIO.exe               桌面程序
+#   dist\POJIA-STUDIO-<ver>-portable.zip 免安装压缩包
+#   （安装包由 build-nsis.ps1 用真正的 NSIS 生成）
 param(
-  [switch]$SkipCab
+  [switch]$SkipCab,
+  [switch]$SkipCSetup
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,6 +27,11 @@ if (-not (Test-Path (Join-Path $sdk "include\WebView2.h"))) {
 
 function Say($m){ Write-Host "▸ $m" -ForegroundColor Cyan }
 
+# 版本号从 host.cpp 读
+$hostSrc = [IO.File]::ReadAllText((Join-Path $c "host.cpp"), [Text.Encoding]::UTF8)
+$ver = [regex]::Match($hostSrc, '#define\s+APP_VER\s+"([^"]+)"').Groups[1].Value
+if (-not $ver) { $ver = "1.0.0" }
+
 # ---------- 1. 暂存载荷 ----------
 Say "暂存载荷 → $stage"
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
@@ -43,6 +50,9 @@ $rt = Join-Path $stage "runtime"
 New-Item -ItemType Directory -Force -Path $rt | Out-Null
 Say "打包 node 运行时"
 Copy-Item $nodeExe (Join-Path $rt "node.exe") -Force
+$stageBytes = (Get-ChildItem $stage -Recurse -File | Measure-Object -Property Length -Sum).Sum
+Write-Host ("  暂存总大小 {0:N1} MB" -f ($stageBytes / 1MB))
+$defBytes = "-DPOJIA_INSTALL_BYTES=" + [string]([int64]$stageBytes)
 
 # ---------- 2. CAB ----------
 $cab = Join-Path $c "payload.cab"
@@ -73,6 +83,10 @@ if (-not $SkipCab) {
   if ($rc -ne 0) { throw "makecab 失败（$rc）" }
   Copy-Item $cabOut $cab -Force
 }
+if (-not (Test-Path $cab)) {
+  $alt = Join-Path $work "payload.cab"
+  if (Test-Path $alt) { Copy-Item $alt $cab -Force } else { throw "缺少 CAB：$cab（去掉 -SkipCab 重新打包）" }
+}
 Say ("CAB {0:N1} MB" -f ((Get-Item $cab).Length / 1MB))
 
 # ---------- 3. 资源 + 编译 ----------
@@ -92,28 +106,29 @@ if ($LASTEXITCODE -ne 0) { throw "windres 失败" }
 $libs = @(
   "-mwindows", "-municode",
   "-lws2_32", "-lole32", "-luuid", "-lshell32", "-lshlwapi",
-  "-luser32", "-lgdi32", "-ladvapi32", "-lcomdlg32", "-ldwmapi", "-loleaut32"
+  "-luser32", "-lgdi32", "-ladvapi32", "-lcomdlg32", "-ldwmapi", "-loleaut32",
+  "-lcomctl32"
 )
 
 Say "编译桌面程序"
 & g++ -std=c++17 -O2 -s -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type `
-      -finput-charset=UTF-8 -fexec-charset=GBK `
+      -finput-charset=UTF-8 -fexec-charset=GBK $defBytes `
       -o "POJIA-STUDIO.exe" host.cpp pojia.res.o @libs
 if ($LASTEXITCODE -ne 0) { throw "g++ 编译（桌面程序）失败" }
 
-Say "编译安装包"
+if (-not $SkipCSetup) { Say "编译安装包"
 # 安装包资源 = 同一个 pojia.rc + 把刚编好的桌面版 exe 作为 RCDATA 2 嵌进去
 (Get-Content pojia.rc -Raw -Encoding utf8) + "`r`n2 RCDATA `"POJIA-STUDIO.exe`"`r`n" | Set-Content setup.rc -Encoding utf8 -NoNewline
 & windres --codepage=65001 -I . setup.rc setup.res.o
 if ($LASTEXITCODE -ne 0) { throw "windres（安装包）失败" }
 & g++ -std=c++17 -O2 -s -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type `
-      -finput-charset=UTF-8 -fexec-charset=GBK -DPOJIA_DEFAULT_SETUP=1 `
-      -o "POJIA-STUDIO-Setup-1.0.0.exe" host.cpp setup.res.o @libs
-if ($LASTEXITCODE -ne 0) { throw "g++ 编译（安装包）失败" }
+      -finput-charset=UTF-8 -fexec-charset=GBK -DPOJIA_DEFAULT_SETUP=1 $defBytes `
+      -o "POJIA-STUDIO-Setup-$ver-c.exe" host.cpp setup.res.o @libs
+if ($LASTEXITCODE -ne 0) { throw "g++ 编译（安装包）失败" } }
 Pop-Location
 
 Copy-Item (Join-Path $work "POJIA-STUDIO.exe") $build -Force
-Copy-Item (Join-Path $work "POJIA-STUDIO-Setup-1.0.0.exe") $build -Force
+if (Test-Path (Join-Path $work "POJIA-STUDIO-Setup-$ver-c.exe")) { Copy-Item (Join-Path $work "POJIA-STUDIO-Setup-$ver-c.exe") $build -Force }
 Get-ChildItem $build -Filter "*.exe" | ForEach-Object {
   Say ("{0}  {1:N1} MB" -f $_.Name, ($_.Length / 1MB))
 }
@@ -125,7 +140,7 @@ if (Test-Path $zipStage) { Remove-Item $zipStage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $zipStage "POJIA-STUDIO") | Out-Null
 Copy-Item (Join-Path $build "POJIA-STUDIO.exe") (Join-Path $zipStage "POJIA-STUDIO") -Force
 $readme = @"
-POJIA STUDIO 1.0.0（免安装）
+POJIA STUDIO $ver（免安装）
 
 双击 POJIA-STUDIO.exe 即打开软件窗口（不是浏览器）。
 首次启动会把界面资源、node 运行时与内嵌内核组件解到 exe 同级的 app\ 目录，约 30 秒。
@@ -135,7 +150,7 @@ POJIA STUDIO 1.0.0（免安装）
 https://github.com/StanlFeek/pojia-studio
 "@
 Set-Content (Join-Path $zipStage "POJIA-STUDIO\使用说明.txt") $readme -Encoding utf8
-$zipPath = Join-Path $dist "POJIA-STUDIO-1.0.0-portable.zip"
+$zipPath = Join-Path $dist "POJIA-STUDIO-$ver-portable.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path (Join-Path $zipStage "POJIA-STUDIO") -DestinationPath $zipPath -CompressionLevel Optimal
 Say ("{0}  {1:N1} MB" -f (Split-Path $zipPath -Leaf), ((Get-Item $zipPath).Length / 1MB))
