@@ -38,8 +38,8 @@
 #define IDI_APP       101
 #define APP_TITLE     "POJIA STUDIO"
 #define APP_ID        "POJIA-STUDIO"
-#define APP_VER       "1.0.2"
-#define APP_BUILD     23
+#define APP_VER       "1.0.3"
+#define APP_BUILD     24
 #define APP_PUB       "StanlFeek"
 #define APP_URL       "https://github.com/StanlFeek/pojia-studio"
 #define GROUP_ID      "1053023889"
@@ -63,6 +63,25 @@ static bool g_allUsers = false;          /* 安装向导：所有用户 / 仅当
 
 static ICoreWebView2Controller* g_ctrl = nullptr;
 static ICoreWebView2* g_web = nullptr;
+
+/* WebView2 初始化：诊断与多级回退（实现在下方 WebView2 段） */
+static const char *u8(const char *s)
+{
+    static char buf[4][MAX_PATH * 2];
+    static int slot = 0;
+    if (!s) return "";
+    char *out = buf[slot++ & 3];
+    wchar_t w[MAX_PATH];
+    if (!MultiByteToWideChar(CP_ACP, 0, s, -1, w, MAX_PATH)) { snprintf(out, MAX_PATH * 2, "%s", s); return out; }
+    if (!WideCharToMultiByte(CP_UTF8, 0, w, -1, out, MAX_PATH * 2, NULL, NULL)) { snprintf(out, MAX_PATH * 2, "%s", s); return out; }
+    return out;
+}
+
+static void wvlog(const char *fmt, ...);
+static bool next_attempt(const char *why);
+static void fail_webview(HRESULT hr);
+static void start_env(void);
+static ICoreWebView2Environment *g_env;
 
 static void W(wchar_t *out, size_t cap, const char *s)
 {
@@ -658,8 +677,10 @@ static void resize_web()
 HRESULT STDMETHODCALLTYPE CtrlHandler::Invoke(HRESULT hr, ICoreWebView2Controller *ctrl)
 {
     if (FAILED(hr) || !ctrl) {
-        die("内嵌内核初始化失败（WebView2）。\n\n请确认系统已安装 Microsoft Edge WebView2 运行时：\n"
-            "https://developer.microsoft.com/microsoft-edge/webview2/");
+        wvlog("CreateCoreWebView2Controller failed: hr=0x%08lX", (unsigned long)hr);
+        if (g_env) { g_env->Release(); g_env = nullptr; }
+        if (next_attempt("controller creation failed")) { start_env(); return S_OK; }
+        fail_webview(hr);
         return S_OK;
     }
     ctrl->AddRef();
@@ -696,43 +717,234 @@ HRESULT STDMETHODCALLTYPE CtrlHandler::Invoke(HRESULT hr, ICoreWebView2Controlle
     return S_OK;
 }
 
+
+/* ---- WebView2 初始化：诊断日志 + 多级回退 ---- */
+
+static int g_wvTry = 0;                     /* 0 正常目录 / 1 清空重建 / 2 TEMP 独立目录 */
+static bool g_wvExplicitRuntime = false;    /* 是否已改用显式运行时目录 */
+static wchar_t g_wvUdf[MAX_PATH] = {0};
+static char g_wvUdfA[MAX_PATH] = {0};
+static char g_wvLogPath[MAX_PATH] = {0};
+static wchar_t g_wvLogPathW[MAX_PATH] = {0};
+
+static void wvlog(const char *fmt, ...)
+{
+    if (!g_wvLogPath[0]) snprintf(g_wvLogPath, sizeof(g_wvLogPath), "%s\\webview.log", g_stateDir);
+    if (!g_wvLogPathW[0]) W(g_wvLogPathW, MAX_PATH, g_wvLogPath);
+    FILE *f = fopen(g_wvLogPath, "ab");
+    if (!f) return;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    fprintf(f, "[%04d-%02d-%02d %02d:%02d:%02d] ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
+static bool dir_writable(const char *dir)
+{
+    if (!dir || !dir[0]) return false;
+    if (!mkdirs(dir)) return false;
+    char probe[MAX_PATH];
+    joinp(probe, sizeof(probe), dir, ".wv-probe");
+    HANDLE h = CreateFileA(probe, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    WriteFile(h, "1", 1, &wrote, NULL);
+    CloseHandle(h);
+    DeleteFileA(probe);
+    return true;
+}
+
+static void rm_tree(const char *dir)
+{
+    if (!dir || !dir[0]) return;
+    char from[MAX_PATH + 2];
+    size_t n = strlen(dir);
+    if (n + 2 > sizeof(from)) return;
+    memcpy(from, dir, n);
+    from[n] = 0;
+    from[n + 1] = 0;
+    SHFILEOPSTRUCTA op;
+    memset(&op, 0, sizeof(op));
+    op.wFunc = FO_DELETE;
+    op.pFrom = from;
+    op.fFlags = FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_NOCONFIRMMKDIR;
+    SHFileOperationA(&op);
+}
+
+/* 找出已安装的 WebView2 运行时目录（Evergreen）。找不到返回 false。 */
+static bool find_runtime_dir(wchar_t *out, int cap)
+{
+    const char *roots[] = {
+        "C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application",
+        "C:\\Program Files\\Microsoft\\EdgeWebView\\Application"
+    };
+    char best[MAX_PATH] = {0};
+    char bestName[64] = {0};
+    for (int i = 0; i < 2; i++) {
+        char pat[MAX_PATH];
+        snprintf(pat, sizeof(pat), "%s\\*", roots[i]);
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(pat, &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            if (fd.cFileName[0] < '0' || fd.cFileName[0] > '9') continue;
+            char exe[MAX_PATH];
+            snprintf(exe, sizeof(exe), "%s\\%s\\msedgewebview2.exe", roots[i], fd.cFileName);
+            if (!file_exists(exe)) continue;
+            if (strcmp(fd.cFileName, bestName) > 0) {
+                snprintf(bestName, sizeof(bestName), "%s", fd.cFileName);
+                snprintf(best, sizeof(best), "%s\\%s", roots[i], fd.cFileName);
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    if (!best[0]) return false;
+    W(out, (size_t)cap, best);
+    return true;
+}
+
+static void pick_udf(void)
+{
+    char udf[MAX_PATH] = {0};
+    const char *tmp = getenv("TEMP");
+    if (!tmp) tmp = getenv("TMP");
+    if (!tmp) tmp = ".";
+
+    if (g_wvTry == 0) {
+        snprintf(udf, sizeof(udf), "%s\\webview", g_stateDir);
+    } else if (g_wvTry == 1) {
+        /* 上一次初始化留下的配置目录可能被写坏或被别的实例占用，清掉重来 */
+        snprintf(udf, sizeof(udf), "%s\\webview", g_stateDir);
+        rm_tree(udf);
+    } else {
+        snprintf(udf, sizeof(udf), "%s\\POJIA-STUDIO\\webview-%lu", tmp, (unsigned long)GetCurrentProcessId());
+    }
+
+    if (!dir_writable(udf)) {
+        wvlog("user data folder not writable: %s", u8(udf));
+        snprintf(udf, sizeof(udf), "%s\\POJIA-STUDIO\\webview-%lu", tmp, (unsigned long)GetCurrentProcessId());
+        dir_writable(udf);
+    }
+    snprintf(g_wvUdfA, sizeof(g_wvUdfA), "%s", udf);
+    W(g_wvUdf, MAX_PATH, udf);
+    wvlog("attempt %d: user data folder = %s", g_wvTry, u8(udf));
+}
+
+static bool next_attempt(const char *why)
+{
+    if (!g_wvExplicitRuntime) {
+        g_wvExplicitRuntime = true;
+        wvlog("%s -> retry with explicit runtime folder", why);
+        return true;
+    }
+    if (g_wvTry < 2) {
+        g_wvTry++;
+        wvlog("%s -> retry with attempt %d", why, g_wvTry);
+        return true;
+    }
+    return false;
+}
+
+static void fail_webview(HRESULT hr)
+{
+    wchar_t rtDir[MAX_PATH] = {0};
+    bool hasRt = find_runtime_dir(rtDir, MAX_PATH);
+    wvlog("all attempts failed: hr=0x%08lX runtime=%s", (unsigned long)hr, hasRt ? "found" : "missing");
+
+    /* 本地服务先留着：用户可以点「重试」，也可以手动用浏览器打开下面的地址 */
+    wchar_t msg[1400];
+    swprintf(msg, 1400,
+        L"内嵌内核初始化失败（WebView2），已自动换 4 种配置重试。\n\n"
+        L"错误码：0x%08lX\n"
+        L"配置目录：%ls\n"
+        L"日志：%ls\n"
+        L"运行时：%ls\n\n"
+        L"「重试」再初始化一次（杀软扫描、开机占满 CPU 时常是暂时的）；\n"
+        L"「取消」退出。若反复失败，可先用浏览器打开 http://127.0.0.1:%d/ ，\n"
+        L"并把上面的日志文件发给作者。",
+        (unsigned long)hr, g_wvUdf, g_wvLogPathW,
+        hasRt ? rtDir : L"未在 Program Files 下找到", g_port);
+
+    if (MessageBoxW(NULL, msg, APP_NAME_W, MB_RETRYCANCEL | MB_ICONERROR) == IDRETRY) {
+        wvlog("user chose retry");
+        g_wvTry = 0;
+        g_wvExplicitRuntime = false;
+        if (g_env) { g_env->Release(); g_env = nullptr; }
+        start_env();
+        return;
+    }
+    wvlog("user cancelled, exiting");
+    stop_server();
+    ExitProcess(1);
+}
+
+static void start_env(void)
+{
+    pick_udf();
+    wchar_t broDir[MAX_PATH] = {0};
+    bool useBro = g_wvExplicitRuntime && find_runtime_dir(broDir, MAX_PATH);
+    HRESULT hr = g_pCreateEnv(useBro ? broDir : NULL, g_wvUdf, nullptr, new EnvHandler());
+    wvlog("CreateCoreWebView2EnvironmentWithOptions(browserDir=%s, udf=%s) -> 0x%08lX",
+          useBro ? "explicit" : "null", u8(g_wvUdfA), (unsigned long)hr);
+    if (FAILED(hr)) {
+        if (next_attempt("environment creation failed")) { start_env(); return; }
+        fail_webview(hr);
+    }
+}
+
 HRESULT STDMETHODCALLTYPE EnvHandler::Invoke(HRESULT hr, ICoreWebView2Environment *env)
 {
     if (FAILED(hr) || !env) {
-        die("内嵌内核不可用（WebView2 运行时缺失）。\n\n"
-            "请安装 Microsoft Edge WebView2 运行时后重试：\n"
-            "https://developer.microsoft.com/microsoft-edge/webview2/");
+        wvlog("environment callback failed: hr=0x%08lX", (unsigned long)hr);
+        if (next_attempt("environment callback failed")) { start_env(); return S_OK; }
+        fail_webview(hr);
         return S_OK;
     }
+    wvlog("environment ready");
+    if (g_env) { g_env->Release(); g_env = nullptr; }
+    g_env = env;
+    if (g_env) g_env->AddRef();
     env->CreateCoreWebView2Controller(g_hwnd, new CtrlHandler());
     return S_OK;
 }
-
 static bool init_webview(HWND hwnd)
 {
+    (void)hwnd;
+    snprintf(g_wvLogPath, sizeof(g_wvLogPath), "%s\\webview.log", g_stateDir);
+    W(g_wvLogPathW, MAX_PATH, g_wvLogPath);
+    wvlog("---- start ----");
+    wvlog("exe=%s", u8(g_exePath));
+    wvlog("state=%s app=%s", u8(g_stateDir), u8(g_appDir));
+    {
+        wchar_t rt[MAX_PATH] = {0};
+        wvlog("runtime=%s", find_runtime_dir(rt, MAX_PATH) ? "found" : "missing");
+    }
+
     /* 先找 exe 同级，再找 app\ 目录 */
     char dll[MAX_PATH];
     joinp(dll, sizeof(dll), g_exeDir, "WebView2Loader.dll");
     if (!file_exists(dll)) joinp(dll, sizeof(dll), g_appDir, "WebView2Loader.dll");
     if (!file_exists(dll)) {
+        wvlog("WebView2Loader.dll missing (looked in exe dir and app dir)");
         die("缺少 WebView2Loader.dll（随程序分发的文件丢失）。");
         return false;
     }
     HMODULE h = LoadLibraryA(dll);
-    if (!h) { die("无法加载 WebView2Loader.dll"); return false; }
+    if (!h) { wvlog("LoadLibrary failed: %s err=%lu", u8(dll), (unsigned long)GetLastError()); die("无法加载 WebView2Loader.dll"); return false; }
     g_pCreateEnv = (PFN_CreateEnv)GetProcAddress(h, "CreateCoreWebView2EnvironmentWithOptions");
-    if (!g_pCreateEnv) { die("WebView2Loader.dll 版本不匹配"); return false; }
+    if (!g_pCreateEnv) { wvlog("export missing in %s", u8(dll)); die("WebView2Loader.dll 版本不匹配"); return false; }
+    wvlog("loader=%s", u8(dll));
 
-    char udf[MAX_PATH];
-    snprintf(udf, sizeof(udf), "%s\\webview", g_stateDir);
-    mkdirs(udf);
-    wchar_t wUdf[MAX_PATH];
-    W(wUdf, MAX_PATH, udf);
-
-    HRESULT hr = g_pCreateEnv(nullptr, wUdf, nullptr, new EnvHandler());
-    if (FAILED(hr)) { dief("创建内嵌内核失败（HRESULT 0x%08lX）", (unsigned long)hr); return false; }
+    start_env();
     return true;
 }
+
 
 /* ---------------- 窗口 ---------------- */
 

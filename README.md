@@ -15,8 +15,8 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `POJIA-STUDIO-1.0.2.exe` | 单文件版（29 MB）：一个 exe 自带全部资源，首次运行把运行时解到 exe 同目录 `app\`（不可写则落 `%LOCALAPPDATA%\POJIA-STUDIO`） |
-| `POJIA-STUDIO-1.0.2-portable.zip` | 免安装版（绿色版，38.7 MB）：解压得到一个完整目录 `POJIA-STUDIO\`，里面是 `POJIA-STUDIO.exe`（0.2 MB）+ `WebView2Loader.dll` + 已解包好的 `app\`（界面资源 / 能力段 / node 运行时 / 使用时说明）。双击即开，约 1 秒起窗，不写注册表、不需要首次解包 |
+| `POJIA-STUDIO-1.0.3.exe` | 单文件版（29 MB）：一个 exe 自带全部资源，首次运行把运行时解到 exe 同目录 `app\`（不可写则落 `%LOCALAPPDATA%\POJIA-STUDIO`） |
+| `POJIA-STUDIO-1.0.3-portable.zip` | 同上，附带一份使用说明（28.8 MB）。解压后双击 `POJIA-STUDIO.exe`，首次运行会把资源解到同目录 `app\` |
 
 双击后是一个**原生 Windows 窗口**（Win32 + 内嵌 WebView2），不是浏览器页面：没有地址栏、任务栏独立图标、右上角自绘的最小化/最大化/关闭，顶栏可拖动。程序内部起一个只监听 `127.0.0.1:7799` 的本地服务，界面资源与 Node 运行时都打包在 exe 里，不联网、不装依赖。
 
@@ -192,6 +192,23 @@ pojia-studio/
 ```
 
 > `payloads/` 里的文件名刻意不叫 `claude.md` / `AGENTS.md` —— 否则会被 DSH 当目录级指令自动注入。
+
+## 打不开：提示「内嵌内核初始化失败（WebView2）」
+
+v1.0.3 起启动时会自动按 4 种配置重试（默认配置 → 显式指定运行时目录 → 清空重建配置目录 → 改用临时目录），绝大多数偶发失败第一次就能自己过去。仍失败时会弹窗，里面有：
+
+- **错误码**：`0x80070002` 之类，可用来判断是「找不到运行时」还是「配置目录写不进去」；
+- **配置目录**：WebView2 的用户数据目录（默认 `%LOCALAPPDATA%\POJIA-STUDIO\webview`）；
+- **日志**：`%LOCALAPPDATA%\POJIA-STUDIO\webview.log`，每次启动都会追加，记录了运行时检测结果、每种配置的尝试与 `HRESULT`。
+
+弹窗里点「重试」会重跑整条链（杀软正扫 100 MB 的 node.exe、开机 CPU 占满时，这类失败常常是一次性的）；点「取消」退出。
+
+排查顺序：
+
+1. 确认 `C:\Program Files (x86)\Microsoft\EdgeWebView\Application\<版本>\msedgewebview2.exe` 存在；没有就装 [WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/)（Evergreen Bootstrapper）。
+2. 打开 `webview.log`：若卡在 `user data folder not writable`，说明配置目录不可写 —— 把 exe 从只读目录（`Program Files`、网络盘、压缩包预览）挪到桌面或 `D:\` 再试，程序也会自动退到 `%TEMP%\POJIA-STUDIO\`。
+3. 若日志里 `runtime=missing`，是运行时确实没装或被安全软件拦掉。
+4. 服务其实已经起来了：浏览器打开 `http://127.0.0.1:7799/` 就是同一套界面（只作为兜底，不作为交付形态）。
 
 ## 排错
 
