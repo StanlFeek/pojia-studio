@@ -154,6 +154,7 @@ https://github.com/StanlFeek/pojia-studio
 "@
 Set-Content (Join-Path $portable "使用说明.txt") $readme -Encoding utf8
 
+Copy-Item (Join-Path $build "POJIA-STUDIO.exe") (Join-Path $dist "POJIA-STUDIO-$ver.exe") -Force
 $zipPath = Join-Path $dist "POJIA-STUDIO-$ver-portable.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path $portable -DestinationPath $zipPath -CompressionLevel Optimal

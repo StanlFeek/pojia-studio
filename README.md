@@ -11,12 +11,9 @@
 
 ## 下载（Windows，单文件桌面程序）
 
-到 [Releases](https://github.com/StanlFeek/pojia-studio/releases) 下载：
+到 [Releases](https://github.com/StanlFeek/pojia-studio/releases) 下载 **`POJIA-STUDIO-1.0.4.exe`**（29 MB）：
 
-| 文件 | 说明 |
-| --- | --- |
-| `POJIA-STUDIO-1.0.3.exe` | 单文件版（29 MB）：一个 exe 自带全部资源，首次运行把运行时解到 exe 同目录 `app\`（不可写则落 `%LOCALAPPDATA%\POJIA-STUDIO`） |
-| `POJIA-STUDIO-1.0.3-portable.zip` | 同上，附带一份使用说明（28.8 MB）。解压后双击 `POJIA-STUDIO.exe`，首次运行会把资源解到同目录 `app\` |
+一个 exe 自带全部资源，首次运行把 Node 运行时与界面解到 exe 同目录 `app\`（该目录不可写时落 `%LOCALAPPDATA%\POJIA-STUDIO\app`）。以后再启动就直接复用，秒开。
 
 双击后是一个**原生 Windows 窗口**（Win32 + 内嵌 WebView2），不是浏览器页面：没有地址栏、任务栏独立图标、右上角自绘的最小化/最大化/关闭，顶栏可拖动。程序内部起一个只监听 `127.0.0.1:7799` 的本地服务，界面资源与 Node 运行时都打包在 exe 里，不联网、不装依赖。
 
@@ -24,7 +21,7 @@
 
 ```powershell
 cd c
-.\build.ps1                    # 出 build\POJIA-STUDIO.exe 与 dist\POJIA-STUDIO-<ver>-portable.zip
+.\build.ps1                    # 出 build\POJIA-STUDIO.exe、dist\POJIA-STUDIO-<ver>.exe 与 dist 下的 zip
 .\build.ps1 -SkipCab           # 只改 host.cpp 时复用旧 CAB，快
 ```
 
@@ -195,18 +192,21 @@ pojia-studio/
 
 ## 打不开：提示「内嵌内核初始化失败（WebView2）」
 
-v1.0.3 起启动时会自动按 4 种配置重试（默认配置 → 显式指定运行时目录 → 清空重建配置目录 → 改用临时目录），绝大多数偶发失败第一次就能自己过去。仍失败时会弹窗，里面有：
+v1.0.3 起启动时会自动按 4 种配置重试（默认配置 → 显式指定运行时目录 → 清空重建配置目录 → 改用 `AppData\LocalLow` / 临时目录），绝大多数偶发失败第一次就能自己过去。仍失败时会弹窗，里面有：
 
-- **错误码**：`0x80070002` 之类，可用来判断是「找不到运行时」还是「配置目录写不进去」；
+- **错误码**：`0x80070002` / `0x8000FFFF` 之类，可用来判断是「找不到运行时」还是「配置目录写不进去」；
 - **配置目录**：WebView2 的用户数据目录（默认 `%LOCALAPPDATA%\POJIA-STUDIO\webview`）；
-- **日志**：`%LOCALAPPDATA%\POJIA-STUDIO\webview.log`，每次启动都会追加，记录了运行时检测结果、每种配置的尝试与 `HRESULT`。
+- **日志**：优先写 `%LOCALAPPDATA%\POJIA-STUDIO\webview.log`；该目录不可写时落到 `%USERPROFILE%\AppData\LocalLow\POJIA-STUDIO-host\webview.log`。日志里第一行 `integrity=0x…` 是进程权限级别。
+- **进程权限**：`0x2000` 正常；`0x1000` 表示这个进程被限制在低权限沙箱里。
+
+> **`0x8000FFFF` + `integrity=0x1000` = 从受限沙箱目录里启动的**：此时 `%LOCALAPPDATA%` 和 `%TEMP%` 都不可写，WebView2 的配置目录建不出来。v1.0.4 会自动把配置目录换到 `AppData\LocalLow`（沙箱里唯一保证可写的目录），这种环境下也能正常启动。如果仍有问题，把 exe 复制到桌面或下载文件夹再运行即可。
 
 弹窗里点「重试」会重跑整条链（杀软正扫 100 MB 的 node.exe、开机 CPU 占满时，这类失败常常是一次性的）；点「取消」退出。
 
 排查顺序：
 
 1. 确认 `C:\Program Files (x86)\Microsoft\EdgeWebView\Application\<版本>\msedgewebview2.exe` 存在；没有就装 [WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/)（Evergreen Bootstrapper）。
-2. 打开 `webview.log`：若卡在 `user data folder not writable`，说明配置目录不可写 —— 把 exe 从只读目录（`Program Files`、网络盘、压缩包预览）挪到桌面或 `D:\` 再试，程序也会自动退到 `%TEMP%\POJIA-STUDIO\`。
+2. 打开 `webview.log`：若卡在 `user data folder not writable`，说明配置目录不可写 —— 程序会自动退到 `AppData\LocalLow`；实在不行把 exe 从只读目录（`Program Files`、网络盘、压缩包预览）挪到桌面再试。
 3. 若日志里 `runtime=missing`，是运行时确实没装或被安全软件拦掉。
 4. 服务其实已经起来了：浏览器打开 `http://127.0.0.1:7799/` 就是同一套界面（只作为兜底，不作为交付形态）。
 

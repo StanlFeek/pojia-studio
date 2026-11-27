@@ -1,4 +1,4 @@
-﻿/*
+/*
  * POJIA STUDIO — 原生桌面外壳（C++ / Win32 + WebView2）
  *
  * 这不是浏览器：界面跑在进程内嵌的 WebView2 里，窗口是独立的原生窗口
@@ -38,8 +38,8 @@
 #define IDI_APP       101
 #define APP_TITLE     "POJIA STUDIO"
 #define APP_ID        "POJIA-STUDIO"
-#define APP_VER       "1.0.3"
-#define APP_BUILD     24
+#define APP_VER       "1.0.4"
+#define APP_BUILD     25
 #define APP_PUB       "StanlFeek"
 #define APP_URL       "https://github.com/StanlFeek/pojia-studio"
 #define GROUP_ID      "1053023889"
@@ -221,6 +221,30 @@ static void init_paths()
         if (portable_ok) joinp(g_appDir, sizeof(g_appDir), g_exeDir, "app");
         else snprintf(g_appDir, sizeof(g_appDir), "%s\\app", g_stateDir);
     }
+}
+
+/* ---------------- 低权限沙箱自愈 ---------------- */
+
+/* 取当前进程的完整性级别（0x1000 低 / 0x2000 中 / 0x3000 高）。失败返回 0。 */
+static DWORD proc_integrity()
+{
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return 0;
+    DWORD sz = 0, il = 0;
+    GetTokenInformation(tok, TokenIntegrityLevel, NULL, 0, &sz);
+    if (sz) {
+        TOKEN_MANDATORY_LABEL *tml = (TOKEN_MANDATORY_LABEL *)malloc(sz);
+        if (tml) {
+            if (GetTokenInformation(tok, TokenIntegrityLevel, tml, sz, &sz)) {
+                PSID sid = (PSID)tml->Label.Sid;
+                DWORD cnt = *GetSidSubAuthorityCount(sid);
+                if (cnt) il = *GetSidSubAuthority(sid, cnt - 1);
+            }
+            free(tml);
+        }
+    }
+    CloseHandle(tok);
+    return il;
 }
 
 /* ---------------- 解包（CAB + expand.exe） ---------------- */
@@ -744,6 +768,39 @@ static void wvlog(const char *fmt, ...)
     fclose(f);
 }
 
+/* 选一个真的能写的日志位置：先 state 目录，再 %TEMP%，最后 exe 目录。
+   沙箱里 state 目录常常写不进去，日志就此消失，排查时什么都看不到。 */
+static void wvlog_open()
+{
+    const char *tmp = getenv("TEMP");
+    if (!tmp) tmp = getenv("TMP");
+    if (!tmp) tmp = ".";
+    const char *up = getenv("USERPROFILE");
+
+    char cand[4][MAX_PATH];
+    snprintf(cand[0], MAX_PATH, "%s\\webview.log", g_stateDir);
+    if (up) snprintf(cand[1], MAX_PATH, "%s\\AppData\\LocalLow\\POJIA-STUDIO-host\\webview.log", up);
+    else cand[1][0] = 0;
+    snprintf(cand[2], MAX_PATH, "%s\\POJIA-STUDIO-host\\webview.log", tmp);
+    snprintf(cand[3], MAX_PATH, "%s\\webview.log", g_exeDir);
+
+    g_wvLogPath[0] = 0;
+    g_wvLogPathW[0] = 0;
+    for (int i = 0; i < 4; i++) {
+        if (!cand[i][0]) continue;
+        char dir[MAX_PATH];
+        snprintf(dir, sizeof(dir), "%s", cand[i]);
+        char *s = strrchr(dir, '\\');
+        if (s) { *s = 0; mkdirs(dir); }
+        FILE *f = fopen(cand[i], "ab");
+        if (!f) continue;
+        fclose(f);
+        snprintf(g_wvLogPath, sizeof(g_wvLogPath), "%s", cand[i]);
+        W(g_wvLogPathW, MAX_PATH, g_wvLogPath);
+        return;
+    }
+}
+
 static bool dir_writable(const char *dir)
 {
     if (!dir || !dir[0]) return false;
@@ -823,12 +880,23 @@ static void pick_udf(void)
         snprintf(udf, sizeof(udf), "%s\\webview", g_stateDir);
         rm_tree(udf);
     } else {
-        snprintf(udf, sizeof(udf), "%s\\POJIA-STUDIO\\webview-%lu", tmp, (unsigned long)GetCurrentProcessId());
+        /* 受限环境（低权限沙箱）里只有 AppData\LocalLow 一定可写，
+           配置目录落在不可写的位置会让 WebView2 报 0x8000FFFF。 */
+        const char *up = getenv("USERPROFILE");
+        char a[MAX_PATH] = {0}, b[MAX_PATH] = {0};
+        if (up) snprintf(a, sizeof(a), "%s\\AppData\\LocalLow\\POJIA-STUDIO\\webview", up);
+        snprintf(b, sizeof(b), "%s\\POJIA-STUDIO\\webview-%lu", tmp, (unsigned long)GetCurrentProcessId());
+        if (a[0] && dir_writable(a)) snprintf(udf, sizeof(udf), "%s", a);
+        else snprintf(udf, sizeof(udf), "%s", b);
     }
 
     if (!dir_writable(udf)) {
         wvlog("user data folder not writable: %s", u8(udf));
-        snprintf(udf, sizeof(udf), "%s\\POJIA-STUDIO\\webview-%lu", tmp, (unsigned long)GetCurrentProcessId());
+        const char *up = getenv("USERPROFILE");
+        char a[MAX_PATH] = {0};
+        if (up) snprintf(a, sizeof(a), "%s\\AppData\\LocalLow\\POJIA-STUDIO\\webview", up);
+        if (a[0] && dir_writable(a)) snprintf(udf, sizeof(udf), "%s", a);
+        else snprintf(udf, sizeof(udf), "%s\\POJIA-STUDIO\\webview-%lu", tmp, (unsigned long)GetCurrentProcessId());
         dir_writable(udf);
     }
     snprintf(g_wvUdfA, sizeof(g_wvUdfA), "%s", udf);
@@ -859,17 +927,22 @@ static void fail_webview(HRESULT hr)
 
     /* 本地服务先留着：用户可以点「重试」，也可以手动用浏览器打开下面的地址 */
     wchar_t msg[1400];
+    DWORD il = proc_integrity();
     swprintf(msg, 1400,
         L"内嵌内核初始化失败（WebView2），已自动换 4 种配置重试。\n\n"
         L"错误码：0x%08lX\n"
         L"配置目录：%ls\n"
         L"日志：%ls\n"
-        L"运行时：%ls\n\n"
+        L"运行时：%ls\n"
+        L"进程权限：0x%lX（0x2000 为正常）\n\n"
         L"「重试」再初始化一次（杀软扫描、开机占满 CPU 时常是暂时的）；\n"
         L"「取消」退出。若反复失败，可先用浏览器打开 http://127.0.0.1:%d/ ，\n"
-        L"并把上面的日志文件发给作者。",
+        L"并把上面的日志文件发给作者。%ls",
         (unsigned long)hr, g_wvUdf, g_wvLogPathW,
-        hasRt ? rtDir : L"未在 Program Files 下找到", g_port);
+        hasRt ? rtDir : L"未在 Program Files 下找到", (unsigned long)il, g_port,
+        il && il < SECURITY_MANDATORY_MEDIUM_RID
+            ? L"\n\n当前进程运行在低权限沙箱中，请把程序复制到桌面或下载目录后再运行。"
+            : L"");
 
     if (MessageBoxW(NULL, msg, APP_NAME_W, MB_RETRYCANCEL | MB_ICONERROR) == IDRETRY) {
         wvlog("user chose retry");
@@ -918,9 +991,11 @@ static bool init_webview(HWND hwnd)
     (void)hwnd;
     snprintf(g_wvLogPath, sizeof(g_wvLogPath), "%s\\webview.log", g_stateDir);
     W(g_wvLogPathW, MAX_PATH, g_wvLogPath);
+    wvlog_open();
     wvlog("---- start ----");
     wvlog("exe=%s", u8(g_exePath));
     wvlog("state=%s app=%s", u8(g_stateDir), u8(g_appDir));
+    wvlog("integrity=0x%lX (0x1000=low sandbox, 0x2000=normal)", (unsigned long)proc_integrity());
     {
         wchar_t rt[MAX_PATH] = {0};
         wvlog("runtime=%s", find_runtime_dir(rt, MAX_PATH) ? "found" : "missing");
@@ -1028,10 +1103,13 @@ static LRESULT CALLBACK SplashProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     static HBRUSH bg = CreateSolidBrush(RGB(15, 15, 17));
     switch (m) {
-    case WM_CTLCOLORSTATIC:
-        SetTextColor((HDC)wp, RGB(238, 238, 240));
+    case WM_CTLCOLORSTATIC: {
+        HWND c = (HWND)lp;
+        int id = GetDlgCtrlID(c);
+        SetTextColor((HDC)wp, id == 2002 ? RGB(150, 150, 158) : RGB(242, 242, 245));
         SetBkMode((HDC)wp, TRANSPARENT);
         return (LRESULT)bg;
+    }
     case WM_ERASEBKGND: {
         RECT rc;
         GetClientRect(h, &rc);
@@ -1062,18 +1140,23 @@ static HWND create_splash(HINSTANCE hInst)
     HWND s = CreateWindowExW(WS_EX_TOPMOST, L"PojiaSplash", APP_NAME_W,
                              WS_POPUP, x, y, w, h, NULL, NULL, hInst, NULL);
 
+    /* 内容整块居中：56px 图标 + 标题 + 副标题，上下留白相等 */
+    const int isz = 56;
+    const int blockTop = 40;
     HWND icon = CreateWindowExW(0, L"STATIC", NULL, WS_CHILD | WS_VISIBLE | SS_ICON,
-                                32, 34, 72, 72, s, NULL, hInst, NULL);
-    HICON ic = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, 64, 64, LR_SHARED);
+                                (w - isz) / 2, blockTop, isz, isz, s, NULL, hInst, NULL);
+    HICON ic = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, 56, 56, LR_SHARED);
     if (!ic) ic = LoadIcon(NULL, IDI_APPLICATION);
-    SendMessageW(icon, WM_SETICON, IMAGE_ICON, (LPARAM)ic);
+    SendMessageW(icon, 0x0170 /* STM_SETICON */, (WPARAM)ic, 0);
 
-    HWND t1 = CreateWindowExW(0, L"STATIC", L"POJIA STUDIO", WS_CHILD | WS_VISIBLE,
-                              124, 40, 300, 30, s, NULL, hInst, NULL);
-    HWND t2 = CreateWindowExW(0, L"STATIC", L"正在启动本地服务…", WS_CHILD | WS_VISIBLE,
-                              124, 74, 300, 24, s, NULL, hInst, NULL);
+    HWND t1 = CreateWindowExW(0, L"STATIC", L"POJIA STUDIO",
+                              WS_CHILD | WS_VISIBLE | SS_CENTER,
+                              0, blockTop + isz + 10, w, 30, s, (HMENU)(INT_PTR)2001, hInst, NULL);
+    HWND t2 = CreateWindowExW(0, L"STATIC", L"正在启动本地服务…",
+                              WS_CHILD | WS_VISIBLE | SS_CENTER,
+                              0, blockTop + isz + 42, w, 24, s, (HMENU)(INT_PTR)2002, hInst, NULL);
 
-    HFONT f1 = CreateFontW(-22, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    HFONT f1 = CreateFontW(-24, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     HFONT f2 = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     SendMessageW(t1, WM_SETFONT, (WPARAM)f1, TRUE);
     SendMessageW(t2, WM_SETFONT, (WPARAM)f2, TRUE);
