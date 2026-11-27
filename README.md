@@ -16,8 +16,8 @@
 | 文件 | 说明 |
 | --- | --- |
 | `POJIA-STUDIO-Setup-1.0.2-x64.exe` | 安装包（真正的 NSIS + MUI2 向导，54.5 MB）：四页向导 → 安装选项 / 选定安装位置 / 正在安装 / 正在完成；装到 `%LOCALAPPDATA%\Programs\POJIA-STUDIO`，桌面与开始菜单快捷方式，控制面板可卸载（`Uninstall.exe /S` 静默） |
-| `POJIA-STUDIO-1.0.2.exe` | 免安装单文件：双击即用，首次运行把运行时解到 exe 同目录 `app\`（不可写则落 `%LOCALAPPDATA%\POJIA-STUDIO`） |
-| `POJIA-STUDIO-1.0.2-portable.zip` | 免安装压缩包（同上，带使用说明） |
+| `POJIA-STUDIO-1.0.2.exe` | 单文件版（29 MB）：一个 exe 自带全部资源，首次运行把运行时解到 exe 同目录 `app\`（不可写则落 `%LOCALAPPDATA%\POJIA-STUDIO`） |
+| `POJIA-STUDIO-1.0.2-portable.zip` | 免安装版（绿色版，38.7 MB）：解压得到一个完整目录 `POJIA-STUDIO\`，里面是 `POJIA-STUDIO.exe`（0.2 MB）+ `WebView2Loader.dll` + 已解包好的 `app\`（界面资源 / 能力段 / node 运行时 / 使用时说明）。双击即开，约 1 秒起窗，不写注册表、不需要首次解包 |
 
 双击后是一个**原生 Windows 窗口**（Win32 + 内嵌 WebView2），不是浏览器页面：没有地址栏、任务栏独立图标、右上角自绘的最小化/最大化/关闭，顶栏可拖动。程序内部起一个只监听 `127.0.0.1:7799` 的本地服务，界面资源与 Node 运行时都打包在 exe 里，不联网、不装依赖。
 

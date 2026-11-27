@@ -31,6 +31,8 @@ function Say($m){ Write-Host "▸ $m" -ForegroundColor Cyan }
 $hostSrc = [IO.File]::ReadAllText((Join-Path $c "host.cpp"), [Text.Encoding]::UTF8)
 $ver = [regex]::Match($hostSrc, '#define\s+APP_VER\s+"([^"]+)"').Groups[1].Value
 if (-not $ver) { $ver = "1.0.0" }
+$bld = [regex]::Match($hostSrc, '#define\s+APP_BUILD\s+(\d+)').Groups[1].Value
+if (-not $bld) { $bld = "0" }
 
 # ---------- 1. 暂存载荷 ----------
 Say "暂存载荷 → $stage"
@@ -132,26 +134,58 @@ Get-ChildItem $build -Filter "*.exe" | ForEach-Object {
   Say ("{0}  {1:N1} MB" -f $_.Name, ($_.Length / 1MB))
 }
 
-# ---------- 4. 免安装 zip ----------
-Say "打包免安装 zip"
+# ---------- 3.5 精简版 exe（不含内嵌 payload，专给免安装目录用） ----------
+Say "编译免安装目录用的精简 exe"
+(Get-Content (Join-Path $work "pojia.rc") -Raw -Encoding utf8).Replace("1 RCDATA `"payload.cab`"`r`n", "") | Set-Content (Join-Path $work "nocab.rc") -Encoding utf8 -NoNewline
+Push-Location $work
+& windres --codepage=65001 -I . nocab.rc nocab.res.o
+if ($LASTEXITCODE -ne 0) { throw "windres（精简版）失败" }
+& g++ -std=c++17 -O2 -s -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type `
+      -finput-charset=UTF-8 -fexec-charset=GBK $defBytes `
+      -o "POJIA-STUDIO-lite.exe" host.cpp nocab.res.o @libs
+if ($LASTEXITCODE -ne 0) { throw "g++ 编译（精简版）失败" }
+Pop-Location
+Say ("POJIA-STUDIO-lite.exe  {0:N1} MB" -f ((Get-Item (Join-Path $work "POJIA-STUDIO-lite.exe")).Length / 1MB))
+
+# ---------- 4. 免安装版（整目录，已解包，双击即启动） ----------
+Say "打包免安装目录"
 $zipStage = Join-Path $work "zip"
 if (Test-Path $zipStage) { Remove-Item $zipStage -Recurse -Force }
-New-Item -ItemType Directory -Force -Path (Join-Path $zipStage "POJIA-STUDIO") | Out-Null
-Copy-Item (Join-Path $build "POJIA-STUDIO.exe") (Join-Path $zipStage "POJIA-STUDIO") -Force
-$readme = @"
-POJIA STUDIO $ver（免安装）
+$portable = Join-Path $zipStage "POJIA-STUDIO"
+New-Item -ItemType Directory -Force -Path (Join-Path $portable "app") | Out-Null
 
-双击 POJIA-STUDIO.exe 即打开软件窗口（不是浏览器）。
-首次启动会把界面资源、node 运行时与内嵌内核组件解到 exe 同级的 app\ 目录，约 30 秒。
-换电脑直接用整个文件夹；卸载 = 删掉 app\ 与 %LOCALAPPDATA%\POJIA-STUDIO 即可。
+# 主程序 + WebView2 加载器 + 已解包好的 app\（不依赖首次运行解包）
+Copy-Item (Join-Path $work "POJIA-STUDIO-lite.exe") (Join-Path $portable "POJIA-STUDIO.exe") -Force
+Copy-Item (Join-Path $stage "WebView2Loader.dll") $portable -Force
+Copy-Item (Join-Path $stage "*") (Join-Path $portable "app") -Recurse -Force
+if (-not (Test-Path (Join-Path $portable "app\WebView2Loader.dll"))) {
+  Copy-Item (Join-Path $stage "WebView2Loader.dll") (Join-Path $portable "app") -Force
+}
+Set-Content (Join-Path $portable "app\payload.stamp") ("{0}-{1}" -f $ver, $bld) -Encoding ascii -NoNewline
+
+$readme = @"
+POJIA STUDIO $ver（免安装版 / 绿色版）
+
+双击 POJIA-STUDIO.exe 即打开软件窗口（不是浏览器），不需要安装、不写注册表。
+整个 POJIA-STUDIO 文件夹就是程序本体，资源与 node 运行时都在 app\ 里，已经解包好，
+所以启动很快；换电脑拷整个文件夹即可。
+
+目录说明
+  POJIA-STUDIO.exe      主程序（Win32 原生窗口 + 内嵌 WebView2）
+  WebView2Loader.dll    WebView2 运行时加载器
+  app\                  界面资源、能力段、node 运行时
+  使用说明.txt          本文件
+
+卸载 = 直接删掉整个文件夹（想连配置和备份一起清，再删 %LOCALAPPDATA%\POJIA-STUDIO）。
 
 交流群 1053023889
 https://github.com/StanlFeek/pojia-studio
 "@
-Set-Content (Join-Path $zipStage "POJIA-STUDIO\使用说明.txt") $readme -Encoding utf8
+Set-Content (Join-Path $portable "使用说明.txt") $readme -Encoding utf8
+
 $zipPath = Join-Path $dist "POJIA-STUDIO-$ver-portable.zip"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-Compress-Archive -Path (Join-Path $zipStage "POJIA-STUDIO") -DestinationPath $zipPath -CompressionLevel Optimal
+Compress-Archive -Path $portable -DestinationPath $zipPath -CompressionLevel Optimal
 Say ("{0}  {1:N1} MB" -f (Split-Path $zipPath -Leaf), ((Get-Item $zipPath).Length / 1MB))
 
 Write-Host ""
