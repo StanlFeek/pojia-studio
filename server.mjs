@@ -147,7 +147,7 @@ const AGENTS = {
     dir: path.join(HOME, ".claude"),
     target: "CLAUDE.md",
     payload: "payload-claude.md",
-    withSections: true,
+    withSections: false,
     command: "claude",
     glyph: "C",
     accent: "#d97757",
@@ -1041,7 +1041,7 @@ async function statePayload() {
     devEnv: dev,
     meta: {
       tool: "POJIA-STUDIO",
-      version: "1.0.8",
+      version: "1.0.9",
       port: PORT,
       dshHome: DSH_HOME,
       sectionsDir: SEC_DIR,

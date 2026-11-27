@@ -11,7 +11,7 @@
 
 ## 下载（Windows，单文件桌面程序）
 
-到 [Releases](https://github.com/StanlFeek/pojia-studio/releases) 下载 **`POJIA-STUDIO-1.0.8.exe`**（29 MB）：
+到 [Releases](https://github.com/StanlFeek/pojia-studio/releases) 下载 **`POJIA-STUDIO-1.0.9.exe`**（29 MB）：
 
 一个 exe 自带全部资源，首次运行把 Node 运行时与界面解到 exe 同目录 `app\`（该目录不可写时落 `%LOCALAPPDATA%\POJIA-STUDIO\app`）。以后再启动就直接复用，秒开。
 
@@ -181,7 +181,7 @@ GET | `/api/health` | 存活探针 |
 | Agent | 写入内容 | 大小 | 说明 |
 |---|---|---|---|
 | DeepSeek Harness | 契约 + 11 个能力段全量 | ~120 KB | 上下文窗口大，全量常驻最省事 |
-| Claude Code / Codex / WorkBuddy | 契约 + 「按需读取」指针 | 2–7 KB | 不再常驻 11 段；需要精确参数时由模型自己读 `%USERPROFILE%\.pojia-studio\knowledge\<段>.md` |
+| Claude Code / Codex / WorkBuddy | 契约 + 「按需读取」指针 | 4–7 KB | 不再常驻 11 段；需要精确参数时由模型自己读 `%USERPROFILE%\.pojia-studio\knowledge\<段>.md` |
 
 为什么只有 Codex 要瘦身：它每轮把整份 `AGENTS.md` 当系统提示重读，226 KB 折合约 9 万 token，
 一轮实测 `input_tokens: 208207`，模型明显变笨、还会被上游网关替换内容。改成按需读取后同一轮降到几千 token。
