@@ -13,6 +13,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
 #include <winsock2.h>
+#include <tlhelp32.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <windowsx.h>
@@ -38,8 +39,8 @@
 #define IDI_APP       101
 #define APP_TITLE     "POJIA STUDIO"
 #define APP_ID        "POJIA-STUDIO"
-#define APP_VER       "1.0.4"
-#define APP_BUILD     25
+#define APP_VER       "1.0.5"
+#define APP_BUILD     26
 #define APP_PUB       "StanlFeek"
 #define APP_URL       "https://github.com/StanlFeek/pojia-studio"
 #define GROUP_ID      "1053023889"
@@ -63,6 +64,14 @@ static bool g_allUsers = false;          /* 安装向导：所有用户 / 仅当
 
 static ICoreWebView2Controller* g_ctrl = nullptr;
 static ICoreWebView2* g_web = nullptr;
+
+// 无系统标题栏：拖动 / 双击最大化由页面通过 postMessage 通知宿主
+static bool  g_dragging = false;
+static POINT g_dragCursor0 = { 0, 0 };
+static RECT  g_dragRect0   = { 0, 0, 0, 0 };
+static void drag_begin(HWND hwnd);
+static void drag_tick(HWND hwnd);
+static void toggle_maximize(HWND hwnd);
 
 /* WebView2 初始化：诊断与多级回退（实现在下方 WebView2 段） */
 static const char *u8(const char *s)
@@ -121,6 +130,9 @@ static bool file_exists(const char *p)
     DWORD a = GetFileAttributesA(p);
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
+
+static void kill_procs_in(const char *dir);
+static void rm_tree(const char *dir);
 
 static bool dir_exists(const char *p)
 {
@@ -265,8 +277,10 @@ static bool extract_res(int id, const char *dst)
     return ok;
 }
 
-static bool extract_payload(const char *target, char *err, size_t errcap)
+static bool extract_payload(const char *targetIn, char *err, size_t errcap)
 {
+    char target[MAX_PATH];
+    snprintf(target, sizeof(target), "%s", targetIn);
     HRSRC res = FindResourceA(NULL, MAKEINTRESOURCEA(IDR_PAYLOAD), (LPCSTR)RT_RCDATA);
     if (!res) { snprintf(err, errcap, "安装包损坏：找不到内嵌资源"); return false; }
     DWORD sz = SizeofResource(NULL, res);
@@ -287,6 +301,20 @@ static bool extract_payload(const char *target, char *err, size_t errcap)
         if (!ok) { snprintf(err, errcap, "写入缓存失败（磁盘空间不足？）"); return false; }
     }
 
+    /* expand.exe 不会覆盖已存在的文件，退出码 1（"已有同名文件"）会让升级直接失败。
+       所以解包前先清掉目标目录；清不掉（占用/只读）时再退回原地解包。 */
+    kill_procs_in(target);
+    if (dir_exists(target)) rm_tree(target);
+    if (dir_exists(target)) {
+        /* 仍有进程占用（例如上次异常退出留下的 node.exe）：再杀一轮并重试 */
+        Sleep(250);
+        kill_procs_in(target);
+        rm_tree(target);
+    }
+    if (dir_exists(target)) {
+        snprintf(err, errcap, "旧版本目录被占用，请先关闭正在运行的 POJIA STUDIO 再启动（%s）", target);
+        return false;
+    }
     if (!mkdirs(target)) { snprintf(err, errcap, "无法创建目录：%s", target); return false; }
 
     char sysDir[MAX_PATH], expandExe[MAX_PATH], cmd[2048];
@@ -698,6 +726,31 @@ static void resize_web()
     g_ctrl->put_Bounds(rc);
 }
 
+struct WebMsgHandler : public ICoreWebView2WebMessageReceivedEventHandler {
+    ULONG ref = 1;
+    HWND  hwnd = nullptr;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **ppv) override
+    {
+        if (!ppv) return E_POINTER;
+        *ppv = this; AddRef(); return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref; }
+    ULONG STDMETHODCALLTYPE Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2 *,
+                                     ICoreWebView2WebMessageReceivedEventArgs *args) override
+    {
+        if (!args) return S_OK;
+        LPWSTR m = NULL;
+        if (SUCCEEDED(args->get_WebMessageAsJson(&m)) && m) {
+            if (wcscmp(m, L"\"pojia-drag\"") == 0) drag_begin(hwnd);
+            else if (wcscmp(m, L"\"pojia-max\"") == 0)  toggle_maximize(hwnd);
+            else if (wcscmp(m, L"\"pojia-min\"") == 0)  ShowWindow(hwnd, SW_MINIMIZE);
+            CoTaskMemFree(m);
+        }
+        return S_OK;
+    }
+};
+
 HRESULT STDMETHODCALLTYPE CtrlHandler::Invoke(HRESULT hr, ICoreWebView2Controller *ctrl)
 {
     if (FAILED(hr) || !ctrl) {
@@ -724,6 +777,10 @@ HRESULT STDMETHODCALLTYPE CtrlHandler::Invoke(HRESULT hr, ICoreWebView2Controlle
     {
         EventRegistrationToken tok;
         g_web->add_NewWindowRequested(new NewWinHandler(), &tok);
+        WebMsgHandler *wm = new WebMsgHandler();
+        wm->hwnd = g_hwnd;
+        EventRegistrationToken tok2;
+        g_web->add_WebMessageReceived(wm, &tok2);
     }
 
     resize_web();
@@ -814,6 +871,37 @@ static bool dir_writable(const char *dir)
     CloseHandle(h);
     DeleteFileA(probe);
     return true;
+}
+
+static void kill_procs_in(const char *dir)
+{
+    size_t dl = strlen(dir);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    DWORD me = GetCurrentProcessId();
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == me || pe.th32ProcessID == 0) continue;
+            HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                                   FALSE, pe.th32ProcessID);
+            if (!h) continue;
+            wchar_t wid[MAX_PATH * 2];
+            DWORD n = MAX_PATH * 2;
+            if (QueryFullProcessImageNameW(h, 0, wid, &n)) {
+                char path[MAX_PATH * 2];
+                WideCharToMultiByte(CP_ACP, 0, wid, -1, path, sizeof(path), NULL, NULL);
+                if (_strnicmp(path, dir, dl) == 0 &&
+                    (path[dl] == '\\' || path[dl] == '/')) {
+                    TerminateProcess(h, 1);
+                    wvlog("killed %s (pid %lu) holding %s", path, (unsigned long)pe.th32ProcessID, dir);
+                }
+            }
+            CloseHandle(h);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
 }
 
 static void rm_tree(const char *dir)
@@ -1023,6 +1111,37 @@ static bool init_webview(HWND hwnd)
 
 /* ---------------- 窗口 ---------------- */
 
+static void drag_begin(HWND hwnd)
+{
+    if (!hwnd || IsZoomed(hwnd)) return;
+    GetCursorPos(&g_dragCursor0);
+    GetWindowRect(hwnd, &g_dragRect0);
+    g_dragging = true;
+    SetTimer(hwnd, 7, 12, NULL);
+}
+
+static void drag_tick(HWND hwnd)
+{
+    if (!g_dragging) { KillTimer(hwnd, 7); return; }
+    if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
+        g_dragging = false;
+        KillTimer(hwnd, 7);
+        return;
+    }
+    POINT p;
+    GetCursorPos(&p);
+    SetWindowPos(hwnd, NULL,
+                 g_dragRect0.left + (p.x - g_dragCursor0.x),
+                 g_dragRect0.top  + (p.y - g_dragCursor0.y),
+                 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void toggle_maximize(HWND hwnd)
+{
+    if (!hwnd) return;
+    ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+}
+
 static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -1083,12 +1202,10 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         DwmExtendFrameIntoClientArea(hwnd, &m);
         return 0;
     }
+    case WM_TIMER:
+        if (wp == 7) { drag_tick(hwnd); return 0; }
+        break;
     case WM_CLOSE:
-        if (g_srvProc) {
-            int r = MessageBoxW(hwnd, L"退出 POJIA STUDIO？\n\n本地服务会一并停止。",
-                                APP_NAME_W, MB_ICONQUESTION | MB_YESNO);
-            if (r != IDYES) return 0;
-        }
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:

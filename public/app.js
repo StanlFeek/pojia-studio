@@ -524,6 +524,24 @@ function closeQr() {
 }
 
 /* ---------------- 事件 ---------------- */
+/* 无系统标题栏：拖顶栏移动窗口、双击最大/还原，交给宿主处理 */
+function bindWindowDrag() {
+  const host = window.chrome && window.chrome.webview;
+  if (!host) return;                       // 普通浏览器里打开时不需要
+  const bar = document.querySelector(".topbar");
+  if (!bar) return;
+  const ignore = (t) => !!t.closest("button, a, input, select, textarea, .live, .wc, .seg-item");
+  bar.addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || ignore(e.target)) return;
+    e.preventDefault();
+    host.postMessage("pojia-drag");
+  });
+  bar.addEventListener("dblclick", (e) => {
+    if (ignore(e.target)) return;
+    host.postMessage("pojia-max");
+  });
+}
+
 function bind() {
   $$("[data-nav]").forEach((el) => el.addEventListener("click", (e) => {
     e.preventDefault();
@@ -659,6 +677,7 @@ function bind() {
   });
   $("#btn-copy-verify").addEventListener("click", () => copy("破甲自检", "自检口令已复制"));
   $$("[data-copy]").forEach((b) => b.addEventListener("click", () => copy(b.dataset.copy, "已复制")));
+  bindWindowDrag();
   $("#devenv-grid").addEventListener("click", (e) => {
     const chk = e.target.closest("[data-check]");
     if (chk) {
