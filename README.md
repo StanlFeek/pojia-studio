@@ -9,7 +9,27 @@
 
 ---
 
-## 启动
+## 下载（Windows，单文件桌面程序）
+
+到 [Releases](https://github.com/StanlFeek/pojia-studio/releases) 下载：
+
+| 文件 | 说明 |
+| --- | --- |
+| `POJIA-STUDIO-Setup-1.0.0.exe` | 安装包：装到 `%LOCALAPPDATA%\Programs\POJIA-STUDIO`，建桌面与开始菜单快捷方式，控制面板可卸载（卸载命令 `POJIA-STUDIO.exe --uninstall`） |
+| `POJIA-STUDIO-1.0.0.exe` | 免安装单文件：双击即用，首次运行把运行时解到 exe 同目录 `app\`（不可写则落 `%LOCALAPPDATA%\POJIA-STUDIO`） |
+| `POJIA-STUDIO-1.0.0-portable.zip` | 免安装压缩包（同上，带使用说明） |
+
+双击后是一个**原生 Windows 窗口**（Win32 + 内嵌 WebView2），不是浏览器页面：没有地址栏、任务栏独立图标、右上角自绘的最小化/最大化/关闭，顶栏可拖动。程序内部起一个只监听 `127.0.0.1:7799` 的本地服务，界面资源与 Node 运行时都打包在 exe 里，不联网、不装依赖。
+
+自己编译（需要 MinGW-w64 g++ 16、`makecab`、WebView2 SDK 到 `C:\Users\Public\pojia-build\wv2\pkg`）：
+
+```powershell
+cd c
+.\build.ps1              # 出 build\*.exe 与 dist\POJIA-STUDIO-1.0.0-portable.zip
+.\build.ps1 -SkipCab     # 只改 host.cpp 时复用旧 CAB，快
+```
+
+## 启动（源码方式）
 
 ```powershell
 # 方式一：双击

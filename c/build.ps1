@@ -102,9 +102,13 @@ Say "编译桌面程序"
 if ($LASTEXITCODE -ne 0) { throw "g++ 编译（桌面程序）失败" }
 
 Say "编译安装包"
+# 安装包资源 = 同一个 pojia.rc + 把刚编好的桌面版 exe 作为 RCDATA 2 嵌进去
+(Get-Content pojia.rc -Raw -Encoding utf8) + "`r`n2 RCDATA `"POJIA-STUDIO.exe`"`r`n" | Set-Content setup.rc -Encoding utf8 -NoNewline
+& windres --codepage=65001 -I . setup.rc setup.res.o
+if ($LASTEXITCODE -ne 0) { throw "windres（安装包）失败" }
 & g++ -std=c++17 -O2 -s -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type `
       -finput-charset=UTF-8 -fexec-charset=GBK -DPOJIA_DEFAULT_SETUP=1 `
-      -o "POJIA-STUDIO-Setup-1.0.0.exe" host.cpp pojia.res.o @libs
+      -o "POJIA-STUDIO-Setup-1.0.0.exe" host.cpp setup.res.o @libs
 if ($LASTEXITCODE -ne 0) { throw "g++ 编译（安装包）失败" }
 Pop-Location
 

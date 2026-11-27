@@ -23,6 +23,7 @@
 #include <oleauto.h>
 #include <eventtoken.h>
 #include <dwmapi.h>
+#include <sddl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,7 +38,7 @@
 #define APP_TITLE     "POJIA STUDIO"
 #define APP_ID        "POJIA-STUDIO"
 #define APP_VER       "1.0.0"
-#define APP_BUILD     8
+#define APP_BUILD     21
 #define APP_PUB       "StanlFeek"
 #define APP_URL       "https://github.com/StanlFeek/pojia-studio"
 #define GROUP_ID      "1053023889"
@@ -116,10 +117,24 @@ static long file_size(const char *p)
 static bool mkdirs(const char *path)
 {
     if (dir_exists(path)) return true;
-    int rc = SHCreateDirectoryExA(NULL, path, NULL);
-    return rc == ERROR_SUCCESS || rc == ERROR_ALREADY_EXISTS || rc == ERROR_FILE_EXISTS;
+    wchar_t wp[MAX_PATH * 2];
+    if (!MultiByteToWideChar(CP_ACP, 0, path, -1, wp, (int)(sizeof(wp) / sizeof(wp[0])))) return false;
+    wchar_t *p = wp;
+    if (p[0] && p[1] == L':') p += 2;   /* 跳过盘符 */
+    if (*p == L'\\') p++;               /* 跳过 "C:\" 里的反斜杠：别把 "C:" 当目录去建 */
+    for (; *p; ++p) {
+        if (*p == L'\\') {
+            *p = 0;
+            if (!CreateDirectoryW(wp, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
+                *p = L'\\';
+                return false;
+            }
+            *p = L'\\';
+        }
+    }
+    if (CreateDirectoryW(wp, NULL)) return true;
+    return GetLastError() == ERROR_ALREADY_EXISTS;
 }
-
 static bool write_all(HANDLE h, const char *data, DWORD len)
 {
     DWORD done = 0;
@@ -188,6 +203,22 @@ static void init_paths()
 }
 
 /* ---------------- 解包（CAB + expand.exe） ---------------- */
+
+/* 把指定 RCDATA 资源原样写到文件（安装包用它把桌面版 exe 落地） */
+static bool extract_res(int id, const char *dst)
+{
+    HRSRC res = FindResourceA(NULL, MAKEINTRESOURCEA(id), (LPCSTR)RT_RCDATA);
+    if (!res) return false;
+    DWORD sz = SizeofResource(NULL, res);
+    HGLOBAL hg = LoadResource(NULL, res);
+    void *data = hg ? LockResource(hg) : NULL;
+    if (!data || !sz) return false;
+    HANDLE h = CreateFileA(dst, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = write_all(h, (const char *)data, sz);
+    CloseHandle(h);
+    return ok;
+}
 
 static bool extract_payload(const char *target, char *err, size_t errcap)
 {
@@ -422,10 +453,13 @@ static bool do_install(char *err, size_t errcap)
 
     char targetExe[MAX_PATH];
     joinp(targetExe, sizeof(targetExe), g_installDir, APP_ID ".exe");
-    if (_stricmp(targetExe, g_exePath) != 0) {
-        if (!CopyFileA(g_exePath, targetExe, FALSE)) {
-            snprintf(err, errcap, "复制程序失败（错误码 %lu）", GetLastError());
-            return false;
+    /* 安装包里嵌着桌面版 exe（RCDATA 2）：优先释放它，千万别把自己的安装器副本当成程序 */
+    if (!extract_res(2, targetExe)) {
+        if (_stricmp(targetExe, g_exePath) != 0) {
+            if (!CopyFileA(g_exePath, targetExe, FALSE)) {
+                snprintf(err, errcap, "释放程序失败（错误码 %lu）", GetLastError());
+                return false;
+            }
         }
     }
 
@@ -771,8 +805,28 @@ static HWND create_splash(HINSTANCE hInst)
 static HWND g_iprog = NULL;
 
 /* 点「开始安装」后真正干活的地方：复制本体 → 解包运行时 → 快捷方式 → 注册表 */
+static void trace(const char *fmt, ...)
+{
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    char path[MAX_PATH], tmp[MAX_PATH];
+    GetTempPathA(sizeof(tmp), tmp);
+    snprintf(path, sizeof(path), "%spojia-setup.log", tmp);
+    FILE *f = fopen(path, "ab");
+    if (f) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        fprintf(f, "[%02d:%02d:%02d] %s\n", st.wHour, st.wMinute, st.wSecond, buf);
+        fclose(f);
+    }
+}
+
 static void setup_do_install(HWND w)
 {
+    trace("setup_do_install enter, installDir=%s exe=%s", g_installDir, g_exePath);
     HWND go = GetDlgItem(w, 2001);
     SetWindowTextW(g_iprog, L"正在解压运行时…（约 30 秒）");
     UpdateWindow(g_iprog);
@@ -780,6 +834,7 @@ static void setup_do_install(HWND w)
 
     char err[1024] = { 0 };
     if (!do_install(err, sizeof(err))) {
+        trace("do_install failed: %s", err);
         wchar_t we[1200];
         W(we, 1200, err);
         MessageBoxW(w, we, APP_NAME_W, MB_ICONERROR | MB_OK);
@@ -788,6 +843,7 @@ static void setup_do_install(HWND w)
         return;
     }
 
+    trace("do_install ok");
     SetWindowTextW(g_iprog, L"安装完成");
     if (MessageBoxW(w, L"安装完成。\n\n桌面与开始菜单已创建快捷方式。\n现在启动？",
                     APP_NAME_W, MB_ICONINFORMATION | MB_YESNO) == IDYES) {
