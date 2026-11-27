@@ -1,0 +1,8 @@
+build/
+dist/
+.shots/
+data/
+node_modules/
+.tmp-*
+*.o
+*.res
