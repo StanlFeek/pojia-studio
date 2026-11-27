@@ -1,0 +1,8 @@
+# pojia-studio bundle patch
+#
+# 只插入一个主机侧条目：pojia-studio（注册会话投影 pojia，供客户端徽标读取）。
+# 破甲正文不在这里写 —— 它由本地 POJIA-STUDIO 工具写到 $DSH_HOME/prompt-inject.md，
+# 本插件只负责把那份文件的真实状态投影给界面。
+- insert:
+    - id: pojia-studio
+      name: pojia-studio

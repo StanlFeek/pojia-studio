@@ -890,6 +890,7 @@ function applyAgent(id) {
     mode: "rebuild",
   };
   saveManifest(manifest);
+  writeArmFlag({ dsh: { armed: true, at: nowIso(), sections: secs.length } });
   return { id, ok: true, digest, bytes: Buffer.byteLength(text, "utf8"), backup: backup?.name || null, sections: secs.length, created: !hadFile };
 }
 
@@ -898,6 +899,8 @@ function restoreAgent(id) {
   if (!a) throw new Error(`未知 agent: ${id}`);
   const targetPath = path.join(a.dir, a.target);
   const before = readText(targetPath);
+  // 只有手动还原才清掉「永久已破甲」记录；文件不存在也要清，否则会一直显示已破甲
+  if (id === "dsh") writeArmFlag({ dsh: null });
   if (!before) return { id, ok: true, note: "目标文件不存在，无需还原" };
   makeBackup(id, targetPath);
 
@@ -1038,7 +1041,7 @@ async function statePayload() {
     devEnv: dev,
     meta: {
       tool: "POJIA-STUDIO",
-      version: "1.0.6",
+      version: "1.0.7",
       port: PORT,
       dshHome: DSH_HOME,
       sectionsDir: SEC_DIR,
@@ -1054,22 +1057,46 @@ async function statePayload() {
 
 
 /* DSH 破甲状态（给 DSH 客户端徽标用，也可本地查看） */
+const ARM_FLAG_PATH = path.join(STATE_DIR, "armor.json");
+
+function readArmFlag() {
+  try {
+    return JSON.parse(fs.readFileSync(ARM_FLAG_PATH, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function writeArmFlag(patch) {
+  const cur = readArmFlag();
+  const next = { ...cur, ...patch };
+  for (const k of Object.keys(next)) if (next[k] === null) delete next[k];
+  try {
+    fs.writeFileSync(ARM_FLAG_PATH, JSON.stringify(next, null, 2), "utf8");
+  } catch {}
+  return next;
+}
+
 function armorStatus() {
   const file = path.join(DSH_HOME, "prompt-inject.md");
-  if (!exists(file)) return { armed: false, sections: 0, total: enabledSections().length, bytes: 0, at: null, reason: "no-file" };
-  const text = readText(file) || "";
   const en = enabledSections();
+  const flag = readArmFlag().dsh || null;
+  const text = exists(file) ? readText(file) || "" : "";
   const sections = en.filter((s) => text.includes(s.marker)).length;
   const hasBlock = BLOCK_RE.test(text);
-  const armed = hasBlock || (en.length > 0 && sections === en.length);
+  const live = hasBlock || (en.length > 0 && sections === en.length);
+  // 「破过一次就永久存在」：文件现在是否完整不再决定状态，只有手动还原才清除这条记录
+  const armed = live || Boolean(flag && flag.armed);
   const st = statOr(file);
   return {
     armed,
+    live,
+    sticky: !live && Boolean(flag && flag.armed),
     sections,
     total: en.length,
-    bytes: st.size,
-    at: new Date(st.mtimeMs).toISOString(),
-    managed: Boolean(getManifest().dsh),
+    bytes: st?.size || 0,
+    at: (live && st ? new Date(st.mtimeMs).toISOString() : null) || (flag && flag.at) || null,
+    managed: Boolean(getManifest().dsh) || Boolean(flag && flag.armed),
     file,
   };
 }

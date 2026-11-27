@@ -1,0 +1,28 @@
+{
+  "name": "pojia-studio",
+  "version": "1.0.0",
+  "description": "POJIA-STUDIO 的 DSH 客户端：在输入框左侧显示破甲状态（已破甲 / 未破甲），状态直接读 ~/.dsh/prompt-inject.md，与本地 POJIA-STUDIO 工具同源。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "immediately": true
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
