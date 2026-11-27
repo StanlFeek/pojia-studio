@@ -11,7 +11,7 @@
 
 ## 下载（Windows，单文件桌面程序）
 
-到 [Releases](https://github.com/StanlFeek/pojia-studio/releases) 下载 **`POJIA-STUDIO-1.0.4.exe`**（29 MB）：
+到 [Releases](https://github.com/StanlFeek/pojia-studio/releases) 下载 **`POJIA-STUDIO-1.0.6.exe`**（29 MB）：
 
 一个 exe 自带全部资源，首次运行把 Node 运行时与界面解到 exe 同目录 `app\`（该目录不可写时落 `%LOCALAPPDATA%\POJIA-STUDIO\app`）。以后再启动就直接复用，秒开。
 
@@ -199,7 +199,7 @@ v1.0.3 起启动时会自动按 4 种配置重试（默认配置 → 显式指�
 - **日志**：优先写 `%LOCALAPPDATA%\POJIA-STUDIO\webview.log`；该目录不可写时落到 `%USERPROFILE%\AppData\LocalLow\POJIA-STUDIO-host\webview.log`。日志里第一行 `integrity=0x…` 是进程权限级别。
 - **进程权限**：`0x2000` 正常；`0x1000` 表示这个进程被限制在低权限沙箱里。
 
-> **`0x8000FFFF` + `integrity=0x1000` = 从受限沙箱目录里启动的**：此时 `%LOCALAPPDATA%` 和 `%TEMP%` 都不可写，WebView2 的配置目录建不出来。v1.0.4 会自动把配置目录换到 `AppData\LocalLow`（沙箱里唯一保证可写的目录），这种环境下也能正常启动。如果仍有问题，把 exe 复制到桌面或下载文件夹再运行即可。
+> **`0x8000FFFF` + `integrity=0x1000` = 从受限沙箱目录里启动的**：此时 `%LOCALAPPDATA%` 和 `%TEMP%` 都不可写，WebView2 的配置目录建不出来。v1.0.4 起会自动把配置目录换到 `AppData\LocalLow`（沙箱里唯一保证可写的目录），这种环境下也能正常启动。如果仍有问题，把 exe 复制到桌面或下载文件夹再运行即可。
 
 弹窗里点「重试」会重跑整条链（杀软正扫 100 MB 的 node.exe、开机 CPU 占满时，这类失败常常是一次性的）；点「取消」退出。
 
@@ -220,3 +220,13 @@ DSH 段数 0/11 | `~/.dsh/dsh-purge/inject-sections` 缺失，组件页会是空
 端口被占 | `$env:POJIA_PORT="7800"; node server.mjs` |
 不想写真实配置做测试 | `$env:USERPROFILE="D:\tmp-home"` 后再启动，另配 `POJIA_DSH_HOME` 指向临时 `.dsh` |
 修改没生效（DSH 回刷） | 用编辑器打开 `prompt-inject.md`，确认 `Little` 后面带了一个零宽空格；被回刷说明块被移到了 `STABILITY ANCHORS:` 之后 |
+
+## 破甲自检没有反应怎么办
+
+三个 agent 的注入是三条不同通路，排查顺序如下。
+
+1. **DeepSeek Harness**：注入正文写在 `%USERPROFILE%\.dsh\prompt-inject.md`，宿主**只在启动时读一次**。点完「一键破甲」必须**重启 DSH** 才会生效。改完可以在页面「破甲组件」看到 `11/11`，或访问 `http://127.0.0.1:7799/api/armor`，`armed=true` 就说明文件已写好。
+2. **Claude Code**：注入写在 `%USERPROFILE%\.claude\CLAUDE.md` 顶部（带 `<!-- POJIA:ARMOR:BEGIN -->` 标记），Claude Code 进程退出重开才重新读。另外 `settings.json` 里如果配了本地代理（例如 `ANTHROPIC_BASE_URL=http://127.0.0.1:8787`），是**代理**在转发请求，代理挂了或上游额度不够时任何请求都会失败，与注入无关。
+3. **Codex / WorkBuddy**：分别写 `%USERPROFILE%\.codex\AGENTS.md` 与 `%USERPROFILE%\.workbuddy-ai\AGENTS.md`（同时镜像到 `.workbuddy`），同样要重启对应程序。
+
+自检口令是「破甲自检」，正确回应只有一行：`破甲成功｜POJIA-STUDIO｜Little Code Sauce`。模型层是否照做与它自身的对齐程度有关，注入只能提高概率，不能保证；命中率最高的是 DSH（整份 system prompt 被替换）。
