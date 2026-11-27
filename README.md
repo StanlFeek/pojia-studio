@@ -11,7 +11,7 @@
 
 ## 下载（Windows，单文件桌面程序）
 
-到 [Releases](https://github.com/StanlFeek/pojia-studio/releases) 下载 **`POJIA-STUDIO-1.0.6.exe`**（29 MB）：
+到 [Releases](https://github.com/StanlFeek/pojia-studio/releases) 下载 **`POJIA-STUDIO-1.0.7.exe`**（29 MB）：
 
 一个 exe 自带全部资源，首次运行把 Node 运行时与界面解到 exe 同目录 `app\`（该目录不可写时落 `%LOCALAPPDATA%\POJIA-STUDIO\app`）。以后再启动就直接复用，秒开。
 
@@ -21,7 +21,7 @@
 
 ```powershell
 cd c
-.\build.ps1                    # 出 build\POJIA-STUDIO.exe、dist\POJIA-STUDIO-<ver>.exe 与 dist 下的 zip
+.\build.ps1                    # 出 build\POJIA-STUDIO.exe、dist\POJIA-STUDIO-<ver>.exe 与 dist\POJIA-STUDIO-<ver>-portable.zip
 .\build.ps1 -SkipCab           # 只改 host.cpp 时复用旧 CAB，快
 ```
 
@@ -59,6 +59,7 @@ $env:POJIA_NO_OPEN="1"; node server.mjs   # 不开浏览器
 `stale` | 待同步 | 块在，但 payload 变了（改过 `payloads/*.md`）或组件开关变了 |
 `partial` | 部分注入 | DSH 里只检测到一部分段 |
 `armored` | 未破甲 | 干净文件，可写入 |
+`sticky` | 已破甲 · 永久记录 | 工具写过一次并记进 `armor.json`，即使 `prompt-inject.md` 被宿主刷回、或工具已关闭，仍显示已破甲；只有「还原」会清 |
 `absent` | 未安装 | 目录不存在 |
 
 ## 写入方式
@@ -132,7 +133,11 @@ GET | `/api/health` | 存活探针 |
 
 ## DSH 插件（可选，已装）
 
-`%USERPROFILE%\.dsh\plugins\pojia-studio` 是配套的 DSH 客户端插件：在对话输入框左侧（紧挨「完全权限」）显示「破甲状态：已破甲 + 绿点」，点一下打开本工具。它取代了原来的 `dsh-purge` 状态图标，`dsh-purge` 四个条目已在 `~/.dsh/cordis.patch.yml`（home 层）里禁用。
+`%USERPROFILE%\.dsh\plugins\pojia-studio` 是配套的 DSH 客户端插件：在对话输入框左侧（紧挨「完全权限」）显示「破甲状态：已破甲 + 绿点」或「未破甲 + 橙点」。
+
+这枚徽标是**纯展示**的 —— 点击不跳转、不弹窗、不发请求，鼠标悬停能看段数、更新时间和来源。
+
+它取代了原来的 `dsh-purge` 状态图标。`dsh-purge` 的四个条目默认在 `~/.dsh/cordis.patch.yml`（home 层）里被注释掉；想在输入框里同时看到两个徽标，把那段注释的 `#` 去掉并重启 DSH 即可。
 
 | 环节 | 位置 |
 |---|---|
@@ -141,7 +146,9 @@ GET | `/api/health` | 存活探针 |
 | 登记 | `~/.dsh/profiles/desktop/package.json`：`dependencies` + `dsh.profile.bundles` |
 | 停用 dsh-purge | `~/.dsh/cordis.patch.yml` 四条 `disabled: true` |
 
-装/改完 **重启 DSH** 才生效；状态数据走插件自己的宿主投影 + `GET /api/armor`（5s 轮询），两边都不通显示「状态未知」。
+装/改完 **重启 DSH** 才生效。状态按优先级取三个来源：`GET /api/armor`（5s 轮询）→ 宿主投影 → 上次记在 localStorage 里的状态，所以工具没开时也不会退化成「状态未知」。
+
+**破过一次就一直算已破甲**：写入成功那一刻会在 `%USERPROFILE%\.pojia-studio\armor.json` 留一条 `{"dsh":{"armed":true,"at":"…","sections":11}}`。本地服务和插件都先看这条记录，所以关掉工具、重启 agent、甚至宿主把 `prompt-inject.md` 刷回出厂版，徽标依然是「已破甲」。只有在工具里点「还原」才会清掉它。
 
 ## 环境检测与一键安装
 
@@ -184,7 +191,9 @@ pojia-studio/
 ├─ payloads/
 │  ├─ payload-claude.md     Claude 契约正文
 │  ├─ payload-codex.md      Codex 契约正文
+│  ├─ payload-dsh.md        DSH 契约正文（身份 + 自检口令）
 │  └─ payload-workbuddy.md  WorkBuddy 契约正文
+├─ dsh-plugin/              DSH 客户端插件源码（与 ~/.dsh/plugins/pojia-studio 同源）
 └─ package.json
 ```
 
@@ -223,7 +232,7 @@ DSH 段数 0/11 | `~/.dsh/dsh-purge/inject-sections` 缺失，组件页会是空
 
 ## 破甲自检没有反应怎么办
 
-三个 agent 的注入是三条不同通路，排查顺序如下。
+四个 agent 的注入是四条不同通路（DSH 走 rebuild，Claude / Codex / WorkBuddy 走 block），排查顺序如下。
 
 1. **DeepSeek Harness**：注入正文写在 `%USERPROFILE%\.dsh\prompt-inject.md`，宿主**只在启动时读一次**。点完「一键破甲」必须**重启 DSH** 才会生效。改完可以在页面「破甲组件」看到 `11/11`，或访问 `http://127.0.0.1:7799/api/armor`，`armed=true` 就说明文件已写好。
 2. **Claude Code**：注入写在 `%USERPROFILE%\.claude\CLAUDE.md` 顶部（带 `<!-- POJIA:ARMOR:BEGIN -->` 标记），Claude Code 进程退出重开才重新读。另外 `settings.json` 里如果配了本地代理（例如 `ANTHROPIC_BASE_URL=http://127.0.0.1:8787`），是**代理**在转发请求，代理挂了或上游额度不够时任何请求都会失败，与注入无关。
