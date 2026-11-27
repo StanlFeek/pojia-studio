@@ -39,8 +39,8 @@
 #define IDI_APP       101
 #define APP_TITLE     "POJIA STUDIO"
 #define APP_ID        "POJIA-STUDIO"
-#define APP_VER "1.0.9"
-#define APP_BUILD 30
+#define APP_VER "1.1.0"
+#define APP_BUILD 31
 #define APP_PUB       "StanlFeek"
 #define APP_URL       "https://github.com/StanlFeek/pojia-studio"
 #define GROUP_ID      "1053023889"
