@@ -144,7 +144,7 @@ GET | `/api/health` | 存活探针 |
 | 插件本体 | `~/.dsh/plugins/pojia-studio/{package.json,index.js,client.js,cordis.patch.yml,README.md}` |
 | 落进 profile | `~/.dsh/profiles/desktop/node_modules/pojia-studio`（junction 指向插件目录） |
 | 登记 | `~/.dsh/profiles/desktop/package.json`：`dependencies` + `dsh.profile.bundles` |
-| 停用 dsh-purge | `~/.dsh/cordis.patch.yml` 四条 `disabled: true` |
+| dsh-purge | `~/.dsh/cordis.patch.yml` 里那四条默认**注释掉**（purge 正常显示）；想让 POJIA 独占徽标就去掉 `#` 再重启 DSH |
 
 装/改完 **重启 DSH** 才生效。状态按优先级取三个来源：`GET /api/armor`（5s 轮询）→ 宿主投影 → 上次记在 localStorage 里的状态，所以工具没开时也不会退化成「状态未知」。
 
