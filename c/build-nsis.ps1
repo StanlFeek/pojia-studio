@@ -34,7 +34,6 @@ New-Item -ItemType Directory -Force -Path $app | Out-Null
 foreach ($i in @("server.mjs", "package.json", "public", "payloads")) {
   Copy-Item (Join-Path $root $i) -Destination $app -Recurse -Force
 }
-Copy-Item (Join-Path $root "启动.cmd") (Join-Path $app "start.cmd") -Force
 Copy-Item (Join-Path $sdk "x64\WebView2Loader.dll") $app -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $app "runtime") | Out-Null
 Copy-Item (Get-Command node).Source (Join-Path $app "runtime\node.exe") -Force

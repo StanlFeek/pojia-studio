@@ -42,7 +42,6 @@ foreach ($i in @("server.mjs", "package.json", "README.md", "public", "payloads"
   if (-not (Test-Path $src)) { throw "缺少 $i" }
   Copy-Item $src -Destination $stage -Recurse -Force
 }
-Copy-Item (Join-Path $root "启动.cmd") (Join-Path $stage "start.cmd") -Force
 Copy-Item (Join-Path $sdk "x64\WebView2Loader.dll") $stage -Force
 
 $nodeExe = (Get-Command node).Source

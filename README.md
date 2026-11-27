@@ -38,10 +38,6 @@ NSIS 用的是 electron-builder 自带的那份（3.0.4.1），解到 `C:\Users\
 ## 启动（源码方式）
 
 ```powershell
-# 方式一：双击
-启动.cmd
-
-# 方式二：命令行
 node server.mjs              # 默认 7799，自动开浏览器
 $env:POJIA_PORT="7800"; node server.mjs
 $env:POJIA_NO_OPEN="1"; node server.mjs   # 不开浏览器
@@ -198,7 +194,6 @@ pojia-studio/
 │  ├─ payload-claude.md     Claude 契约正文
 │  ├─ payload-codex.md      Codex 契约正文
 │  └─ payload-workbuddy.md  WorkBuddy 契约正文
-├─ 启动.cmd                双击启动
 └─ package.json
 ```
 
