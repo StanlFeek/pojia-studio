@@ -1,11 +1,11 @@
-#include <windows.h>
+﻿#include <windows.h>
 
 1 RCDATA "payload.cab"
 101 ICON "pojia.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,2,22
- PRODUCTVERSION 1,0,2,22
+ FILEVERSION 1,0,2,23
+ PRODUCTVERSION 1,0,2,23
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "POJIA STUDIO"
             VALUE "FileDescription", "POJIA STUDIO - 一键破甲"
-            VALUE "FileVersion", "1.0.2.22"
+            VALUE "FileVersion", "1.0.2.23"
             VALUE "InternalName", "POJIA-STUDIO"
             VALUE "LegalCopyright", "MIT License"
             VALUE "OriginalFilename", "POJIA-STUDIO.exe"
             VALUE "ProductName", "POJIA STUDIO"
-            VALUE "ProductVersion", "1.0.2"
+            VALUE "ProductVersion", "1.0.2.23"
             VALUE "Comments", "QQ 群 1053023889"
         END
     END

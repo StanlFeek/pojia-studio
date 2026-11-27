@@ -6,7 +6,7 @@
 #   （安装包由 build-nsis.ps1 用真正的 NSIS 生成）
 param(
   [switch]$SkipCab,
-  [switch]$SkipCSetup
+  [switch]$WithSetup
 )
 
 $ErrorActionPreference = "Stop"
@@ -117,7 +117,7 @@ Say "编译桌面程序"
       -o "POJIA-STUDIO.exe" host.cpp pojia.res.o @libs
 if ($LASTEXITCODE -ne 0) { throw "g++ 编译（桌面程序）失败" }
 
-if (-not $SkipCSetup) { Say "编译安装包"
+if ($WithSetup) { Say "编译安装包"
 # 安装包资源 = 同一个 pojia.rc + 把刚编好的桌面版 exe 作为 RCDATA 2 嵌进去
 (Get-Content pojia.rc -Raw -Encoding utf8) + "`r`n2 RCDATA `"POJIA-STUDIO.exe`"`r`n" | Set-Content setup.rc -Encoding utf8 -NoNewline
 & windres --codepage=65001 -I . setup.rc setup.res.o
@@ -134,49 +134,20 @@ Get-ChildItem $build -Filter "*.exe" | ForEach-Object {
   Say ("{0}  {1:N1} MB" -f $_.Name, ($_.Length / 1MB))
 }
 
-# ---------- 3.5 精简版 exe（不含内嵌 payload，专给免安装目录用） ----------
-Say "编译免安装目录用的精简 exe"
-(Get-Content (Join-Path $work "pojia.rc") -Raw -Encoding utf8).Replace("1 RCDATA `"payload.cab`"`r`n", "") | Set-Content (Join-Path $work "nocab.rc") -Encoding utf8 -NoNewline
-Push-Location $work
-& windres --codepage=65001 -I . nocab.rc nocab.res.o
-if ($LASTEXITCODE -ne 0) { throw "windres（精简版）失败" }
-& g++ -std=c++17 -O2 -s -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type `
-      -finput-charset=UTF-8 -fexec-charset=GBK $defBytes `
-      -o "POJIA-STUDIO-lite.exe" host.cpp nocab.res.o @libs
-if ($LASTEXITCODE -ne 0) { throw "g++ 编译（精简版）失败" }
-Pop-Location
-Say ("POJIA-STUDIO-lite.exe  {0:N1} MB" -f ((Get-Item (Join-Path $work "POJIA-STUDIO-lite.exe")).Length / 1MB))
-
-# ---------- 4. 免安装版（整目录，已解包，双击即启动） ----------
-Say "打包免安装目录"
+# ---------- 4. 免安装 zip（单文件） ----------
+Say "打包免安装 zip"
 $zipStage = Join-Path $work "zip"
 if (Test-Path $zipStage) { Remove-Item $zipStage -Recurse -Force }
 $portable = Join-Path $zipStage "POJIA-STUDIO"
-New-Item -ItemType Directory -Force -Path (Join-Path $portable "app") | Out-Null
-
-# 主程序 + WebView2 加载器 + 已解包好的 app\（不依赖首次运行解包）
-Copy-Item (Join-Path $work "POJIA-STUDIO-lite.exe") (Join-Path $portable "POJIA-STUDIO.exe") -Force
-Copy-Item (Join-Path $stage "WebView2Loader.dll") $portable -Force
-Copy-Item (Join-Path $stage "*") (Join-Path $portable "app") -Recurse -Force
-if (-not (Test-Path (Join-Path $portable "app\WebView2Loader.dll"))) {
-  Copy-Item (Join-Path $stage "WebView2Loader.dll") (Join-Path $portable "app") -Force
-}
-Set-Content (Join-Path $portable "app\payload.stamp") ("{0}-{1}" -f $ver, $bld) -Encoding ascii -NoNewline
+New-Item -ItemType Directory -Force -Path $portable | Out-Null
+Copy-Item (Join-Path $build "POJIA-STUDIO.exe") $portable -Force
 
 $readme = @"
-POJIA STUDIO $ver（免安装版 / 绿色版）
+POJIA STUDIO $ver（免安装）
 
-双击 POJIA-STUDIO.exe 即打开软件窗口（不是浏览器），不需要安装、不写注册表。
-整个 POJIA-STUDIO 文件夹就是程序本体，资源与 node 运行时都在 app\ 里，已经解包好，
-所以启动很快；换电脑拷整个文件夹即可。
-
-目录说明
-  POJIA-STUDIO.exe      主程序（Win32 原生窗口 + 内嵌 WebView2）
-  WebView2Loader.dll    WebView2 运行时加载器
-  app\                  界面资源、能力段、node 运行时
-  使用说明.txt          本文件
-
-卸载 = 直接删掉整个文件夹（想连配置和备份一起清，再删 %LOCALAPPDATA%\POJIA-STUDIO）。
+双击 POJIA-STUDIO.exe 即打开软件窗口（不是浏览器页面）。
+首次启动会把界面资源、node 运行时与内嵌组件解到 exe 同级的 app\ 目录（约 30 MB 解成 96 MB），
+之后每次启动都很快。换电脑直接用整个文件夹；卸载 = 删掉 app\ 与 %LOCALAPPDATA%\POJIA-STUDIO 即可。
 
 交流群 1053023889
 https://github.com/StanlFeek/pojia-studio

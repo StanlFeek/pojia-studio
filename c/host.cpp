@@ -1,4 +1,4 @@
-/*
+﻿/*
  * POJIA STUDIO — 原生桌面外壳（C++ / Win32 + WebView2）
  *
  * 这不是浏览器：界面跑在进程内嵌的 WebView2 里，窗口是独立的原生窗口
@@ -39,7 +39,7 @@
 #define APP_TITLE     "POJIA STUDIO"
 #define APP_ID        "POJIA-STUDIO"
 #define APP_VER       "1.0.2"
-#define APP_BUILD     22
+#define APP_BUILD     23
 #define APP_PUB       "StanlFeek"
 #define APP_URL       "https://github.com/StanlFeek/pojia-studio"
 #define GROUP_ID      "1053023889"
@@ -622,6 +622,31 @@ struct CtrlHandler : public ICoreWebView2CreateCoreWebView2ControllerCompletedHa
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT hr, ICoreWebView2Controller *ctrl) override;
 };
 
+/* 页面里 target=_blank / window.open 的链接：交给系统默认浏览器打开，
+   否则 WebView2 会建一个从属本进程的弹窗，主程序一退它就跟着消失。 */
+struct NewWinHandler : public ICoreWebView2NewWindowRequestedEventHandler {
+    ULONG ref = 1;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **ppv) override
+    {
+        if (!ppv) return E_POINTER;
+        *ppv = this; AddRef(); return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref; }
+    ULONG STDMETHODCALLTYPE Release() override { ULONG r = --ref; if (!r) delete this; return r; }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2 *, ICoreWebView2NewWindowRequestedEventArgs *args) override
+    {
+        if (args) {
+            LPWSTR uri = NULL;
+            if (SUCCEEDED(args->get_Uri(&uri)) && uri) {
+                ShellExecuteW(NULL, L"open", uri, NULL, NULL, SW_SHOWNORMAL);
+                CoTaskMemFree(uri);
+            }
+            args->put_Handled(TRUE);
+        }
+        return S_OK;
+    }
+};
+
 static void resize_web()
 {
     if (!g_ctrl || !g_hwnd) return;
@@ -649,6 +674,11 @@ HRESULT STDMETHODCALLTYPE CtrlHandler::Invoke(HRESULT hr, ICoreWebView2Controlle
         st->put_AreDevToolsEnabled(FALSE);
         st->put_IsZoomControlEnabled(FALSE);
         st->put_AreDefaultScriptDialogsEnabled(TRUE);
+    }
+
+    {
+        EventRegistrationToken tok;
+        g_web->add_NewWindowRequested(new NewWinHandler(), &tok);
     }
 
     resize_web();
