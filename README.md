@@ -71,7 +71,7 @@ $env:POJIA_NO_OPEN="1"; node server.mjs   # 不开浏览器
 1. 去掉旧的 POJIA 块；
 2. 在最早的段标题处切到 `STABILITY ANCHORS:` 之前；
 3. 插入新区块（BEGIN 注释里带 `id` 与 `sha`）；
-4. 把首个 `PoJia-Agent` 改写成 `Little\u200B Code Sauce`（零宽空格），避免被判定成出厂版。
+4. 把整份文本里残留的旧人格名（含历史上的零宽空格变体）统一清成 `PoJia-Agent`，清完后宿主不再判定为出厂版。
 
 ## 注入量一致（v1.1）
 
@@ -252,7 +252,7 @@ v1.0.3 起启动时会自动按 4 种配置重试（默认配置 → 显式指�
 DSH 段数 0/11 | `~/.dsh/dsh-purge/inject-sections` 缺失，组件页会是空的 |
 端口被占 | `$env:POJIA_PORT="7800"; node server.mjs` |
 不想写真实配置做测试 | `$env:USERPROFILE="D:\tmp-home"` 后再启动，另配 `POJIA_DSH_HOME` 指向临时 `.dsh` |
-修改没生效（DSH 回刷） | 用编辑器打开 `prompt-inject.md`，确认 `Little` 后面带了一个零宽空格；被回刷说明块被移到了 `STABILITY ANCHORS:` 之后 |
+| 修改没生效（DSH 回刷） | 打开 `prompt-inject.md` 确认 `POJIA:ARMOR:BEGIN` 块在 `STABILITY ANCHORS:` 之前；若被回刷，说明块被移动了位置 |
 
 ## 破甲自检没有反应怎么办
 
