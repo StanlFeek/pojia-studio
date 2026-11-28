@@ -646,6 +646,8 @@ async function ensureGateway() {
 const WRITER_PORT = Number(process.env.POJIA_WRITER_PORT || 11434);
 const WRITER_BASE = `http://127.0.0.1:${WRITER_PORT}`;
 const WRITER_HOMES = [path.join(STATE_DIR, "writer"), "D:\\pojia-writer"];
+// writerHealth() 的短 TTL 缓存（前端每 2 秒轮询 /api/state）
+let _whCache = null;
 
 function writerFiles() {
   const models = [];
@@ -675,6 +677,16 @@ function writerFiles() {
 }
 
 async function writerHealth() {
+  // 6 秒内复用上次探测结果：前端每 2 秒轮询 /api/state，写手没起时
+  // 每次都要等满 1.5 秒超时，界面会明显发木。
+  const t0 = Date.now();
+  if (_whCache && t0 - _whCache.ms < 6000) return _whCache.val;
+  const val = await writerHealthOnce();
+  _whCache = { ms: t0, val };
+  return val;
+}
+
+async function writerHealthOnce() {
   try {
     const ctl = new AbortController();
     const t = setTimeout(() => ctl.abort(), 1500);
@@ -987,7 +999,9 @@ function syncWritingConfig() {
 }
 
 async function ensureWriterOnce() {
-  let h = await writerHealth();
+  // 这里必须绕过 6 秒缓存：刚 spawn 完要立刻探到「已就绪」，
+  // 否则缓存里那条 null 会把刚起来的写手判成失败。
+  let h = await writerHealthOnce();
   if (h) return { ok: true, already: true, health: h, ...writerSummary() };
   const f = writerFiles();
   if (!f.exe) {
@@ -1031,10 +1045,14 @@ async function ensureWriterOnce() {
   } catch (e) {
     return { ok: false, error: String(e.message || e), ...writerSummary() };
   }
+  _whCache = null;
   for (let i = 0; i < 240; i++) {
     await new Promise((r) => setTimeout(r, 500));
-    h = await writerHealth();
-    if (h) return { ok: true, started: true, health: h, log: logPath, ...writerSummary() };
+    h = await writerHealthOnce();
+    if (h) {
+      _whCache = null;
+      return { ok: true, started: true, health: h, log: logPath, ...writerSummary() };
+    }
   }
   return { ok: false, error: "写作模型 120 秒内没就绪（CPU 首次加载慢，稍后重试或看日志）", log: logPath, ...writerSummary() };
 }
@@ -2011,6 +2029,7 @@ async function statePayload() {
     ? { items: devCache.data, at: new Date(devCache.at).toISOString(), cached: true }
     : { items: [], at: null, cached: false };
   return {
+    version: APP_VERSION,
     agents,
     writeBlocked: WRITE_BLOCKED,
     warnings: APPLY_WARNINGS.slice(-8),

@@ -557,11 +557,41 @@ const PREAMBLE_RE = /^(?:好|好的|好呀|当然|当然可以|以下|下面|这
 
 // 中文排版清洗：引号前后不留空格、标点前不留空格、连续空行压成一行。
 // 小模型（Qwen 系）中文输出几乎必然带「「嗯……」 他说」这种英文式空格，不洗就是肉眼可见的糙。
+// 常用繁体 → 简体（只覆盖这类小说里高频出现的那些字，够用且不会误伤）
+const TRAD2SIMP = {
+  陳: "陈", 張: "张", 們: "们", 這: "这", 時: "时", 後: "后", 個: "个", 說: "说",
+  來: "来", 會: "会", 麼: "么", 幾: "几", 愛: "爱", 體: "体", 髮: "发", 乾: "干",
+  濕: "湿", 裡: "里", 啟: "启", 動: "动", 實: "实", 壓: "压", 顫: "颤", 誰: "谁",
+  邊: "边", 過: "过", 對: "对", 開: "开", 關: "关", 無: "无", 現: "现", 種: "种",
+  樣: "样", 臉: "脸", 頭: "头", 頸: "颈", 腳: "脚", 覺: "觉", 讓: "让", 給: "给",
+  還: "还", 見: "见", 聽: "听", 緊: "紧", 鬆: "松", 軟: "软", 熱: "热", 燙: "烫",
+  於: "于", 與: "与", 為: "为", 從: "从", 將: "将", 應: "应", 該: "该", 齒: "齿",
+  陰: "阴", 陽: "阳", 慾: "欲", 歡: "欢", 樂: "乐", 滿: "满", 濺: "溅", 灑: "洒",
+  隱: "隐", 湧: "涌", 華: "华", 費: "费", 離: "离", 氣: "气", 聲: "声", 號: "号",
+  傳: "传", 統: "统", 劃: "划", 簽: "签", 嚴: "严", 潔: "洁", 濃: "浓", 額: "额",
+  訓: "训", 練: "练", 響: "响", 罷: "罢", 嗎: "吗", 問: "问", 題: "题", 話: "话",
+  認: "认", 識: "识", 詞: "词", 須: "须", 頂: "顶", 節: "节", 殼: "壳", 盡: "尽",
+};
+
 function polish(t) {
   let s = String(t || "");
   s = s.replace(/[「“"]\s+/g, (m) => m[0]);
   s = s.replace(/\s+([」”"])/g, "$1");
   s = s.replace(/\s+([，。！？、；：…])/g, "$1");
+  // 小模型常把中文标点写成半角（「沙哑, 耳畔」）：紧挨中文时一律转全角，空格一起吃掉。
+  s = s.replace(/,\s*(?=[\u4e00-\u9fa5])/g, "，");
+  s = s.replace(/;\s*(?=[\u4e00-\u9fa5])/g, "；");
+  s = s.replace(/:\s*(?=[\u4e00-\u9fa5])/g, "：");
+  s = s.replace(/!(?=\s*[\u4e00-\u9fa5])/g, "！");
+  s = s.replace(/\?(?=\s*[\u4e00-\u9fa5])/g, "？");
+  s = s.replace(/(?<=[\u4e00-\u9fa5])\.(?=[\s]*[\u4e00-\u9fa5])/g, "。");
+  s = s.replace(/([，。！？、；：])\s+(?=[\u4e00-\u9fa5])/g, "$1");
+  // 引号收尾后接中文（「放开手！」 林漾）也要吃掉空格
+  s = s.replace(/([」”"])\s+(?=[\u4e00-\u9fa5])/g, "$1");
+  s = s.replace(/([」”"])\s*([，。！？])/g, "$2$1");
+  s = s.replace(/…+\s+(?=[\u4e00-\u9fa5])/g, (m) => m.trimEnd()); // 「再… 用力」省略号后不留空格
+  // 小模型偶尔冒出繁体字（陳默 / 顫抖），统一转简体，避免同一篇里简繁混排
+  s = s.replace(/[\u4e00-\u9fa5]/g, (ch) => TRAD2SIMP[ch] || ch);
   s = s.replace(/[ \t]{2,}/g, " ");
   s = s.replace(/\n{3,}/g, "\n\n");
   return s;
@@ -584,6 +614,23 @@ function bigrams(s) {
   return out;
 }
 
+// 4-gram：小模型最典型的退化不是整句重复，而是「同一句骨架换个说法再来一遍」
+// （「陈默认为她会制止自己」→「陈默认为她会阻止自己时」），二元组 Jaccard 抓不住，
+// 4-gram 重叠率能抓到。
+function grams4(s) {
+  const t = String(s).replace(/[\s，。！？、；：""''「」…—,.!?;:()（）]/g, "");
+  const out = new Set();
+  for (let i = 0; i + 3 < t.length; i++) out.add(t.slice(i, i + 4));
+  return out;
+}
+
+function overlap4(a, b) {
+  if (!a.size || !b.size) return 0;
+  let inter = 0;
+  for (const g of a) if (b.has(g)) inter++;
+  return inter / Math.min(a.size, b.size);
+}
+
 function similarSentence(a, b) {
   const x = String(a).trim();
   const y = String(b).trim();
@@ -602,7 +649,26 @@ function makeTidy() {
   let buf = "";
   let last = "";
   let first = true;
+  let ctx = ""; // 已发出的正文尾部，给 fixPerson 判断性别用
+  const recent = []; // 最近 4 句的 4-gram，用来掐「换说法复读」
   const END = /[。！？!?…\n]/;
+  const dup = (sent) => {
+    if (!sent.trim()) return true;
+    if (last && similarSentence(sent, last)) return true;
+    const g = grams4(sent);
+    if (g.size >= 3) {
+      for (const r of recent) if (overlap4(g, r) >= 0.55) return true;
+    }
+    return false;
+  };
+  const keep = (sent) => {
+    last = sent;
+    const g = grams4(sent);
+    if (g.size >= 3) {
+      recent.push(g);
+      if (recent.length > 4) recent.shift();
+    }
+  };
   return function push(delta, flush) {
     buf += delta;
     let outText = "";
@@ -616,9 +682,8 @@ function makeTidy() {
         first = false;
         if (!sent.trim()) continue;
       }
-      if (!sent.trim()) continue;
-      if (last && similarSentence(sent, last)) continue;
-      last = sent;
+      if (dup(sent)) continue;
+      keep(sent);
       outText += polish(sent);
     }
     if (flush) {
@@ -628,15 +693,45 @@ function makeTidy() {
         rest = stripPreamble(rest);
         first = false;
       }
-      if (rest.trim() && !(last && similarSentence(rest, last))) outText += polish(rest);
+      if (!dup(rest)) {
+        keep(rest);
+        outText += polish(rest);
+      }
+    }
+    if (outText) {
+      // 上一条尾巴还停在引号里时，这一条整体属于对白，不能被当叙述改写人称
+      const opened = (ctx.match(/「/g) || []).length > (ctx.match(/」/g) || []).length;
+      outText = opened ? fixPerson("「" + outText, ctx).slice(1) : fixPerson(outText, ctx);
+      ctx = (ctx + outText).slice(-400);
     }
     return outText;
   };
 }
 
+// 小模型在长上下文里会突然切成第一人称（「我能感受到…」「崩溃在我的肉棒上」）。
+// 叙述段里的「我」一律按上下文里他/她的出现比例改回第三人称；引号内的对白不动（那里「我」合法）。
+function fixPerson(text, ctx = "") {
+  if (!text || !/我/.test(text)) return text;
+  const parts = String(text).split(/(「[^」]*」)/);
+  let out = "";
+  for (const part of parts) {
+    if (!part) continue;
+    if (part.startsWith("「") || !/我/.test(part)) {
+      out += part;
+      continue;
+    }
+    const seen = ctx + out;
+    const male = (seen.match(/他/g) || []).length;
+    const female = (seen.match(/她/g) || []).length;
+    const ref = male >= female ? "他" : "她";
+    out += part.replace(/我们/g, "他们").replace(/我的/g, ref + "的").replace(/我(?!们)/g, ref);
+  }
+  return out;
+}
+
 function tidyText(t) {
   const push = makeTidy();
-  return push(String(t || ""), true);
+  return fixPerson(push(String(t || ""), true), "");
 }
 
 // 写作后端没在跑时，敲一下主程序（默认 7799）的 /api/writer，让它把 llama-server 拉起来。

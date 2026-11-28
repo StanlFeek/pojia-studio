@@ -419,7 +419,7 @@ function renderWriter(d) {
   const bar = $("#writer-bar");
   const fill = $("#writer-bar-fill");
   const ib = $("#btn-writer-install");
-  if (bar) bar.hidden = !installing && ins.phase !== "done";
+  if (bar) bar.hidden = !installing; // 装完就收起进度条，别留一条 100% 的横线占位
   if (fill) fill.style.width = Math.max(2, Math.min(100, Number(ins.pct) || 0)) + "%";
   if (ib) {
     ib.hidden = installing || !!(h && w.exe && w.model);
