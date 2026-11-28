@@ -532,6 +532,67 @@ async function localUpstreams() {
   return { list, cc };
 }
 
+/* ------------------------------------------------------------------ */
+/* Claude Code CLI：把 ANTHROPIC_BASE_URL 改到本机网关（用户主动切换）      */
+/* 默认不动：网关没起时 CLI 会直接连不上，所以必须是显式开关 + 可回滚。      */
+/* ------------------------------------------------------------------ */
+const CLAUDE_SETTINGS = path.join(CLAUDE_DIR, "settings.json");
+const CLAUDE_CLI_STATE = path.join(STATE_DIR, "claude-cli.json");
+
+function claudeCliInfo() {
+  const raw = readText(CLAUDE_SETTINGS) || "";
+  let base = "";
+  try {
+    const j = raw ? JSON.parse(raw) : null;
+    base = String((j && j.env && j.env.ANTHROPIC_BASE_URL) || "");
+  } catch {
+    base = "";
+  }
+  const st = readJson(CLAUDE_CLI_STATE, null) || {};
+  return {
+    path: CLAUDE_SETTINGS,
+    exists: !!raw,
+    base,
+    viaGateway: base.includes(`127.0.0.1:${GW_PORT}`),
+    was: String(st.was || ""),
+  };
+}
+
+function setClaudeCliGateway(on) {
+  const raw = readText(CLAUDE_SETTINGS) || "";
+  let j;
+  try {
+    j = raw ? JSON.parse(raw) : {};
+  } catch {
+    return { ok: false, error: "~/.claude/settings.json 不是合法 JSON，先修好再切换" };
+  }
+  if (!j || typeof j !== "object" || Array.isArray(j)) return { ok: false, error: "settings.json 结构异常，先修好再切换" };
+  j.env = j.env && typeof j.env === "object" ? j.env : {};
+  const before = String(j.env.ANTHROPIC_BASE_URL || "");
+  const viaGw = before.includes(`127.0.0.1:${GW_PORT}`);
+
+  if (on) {
+    if (viaGw) return { ok: true, changed: false, base: before, info: claudeCliInfo() };
+    makeBackup("claude", CLAUDE_SETTINGS);
+    writeJson(CLAUDE_CLI_STATE, { was: before, at: nowIso() });
+    j.env.ANTHROPIC_BASE_URL = GW_BASE;
+    fs.mkdirSync(path.dirname(CLAUDE_SETTINGS), { recursive: true });
+    fs.writeFileSync(CLAUDE_SETTINGS, JSON.stringify(j, null, 2) + "\n", "utf8");
+    return { ok: true, changed: true, base: GW_BASE, was: before, info: claudeCliInfo() };
+  }
+
+  if (!viaGw) return { ok: true, changed: false, base: before, info: claudeCliInfo() };
+  const st = readJson(CLAUDE_CLI_STATE, null) || {};
+  const was = String(st.was || "").trim();
+  if (!was) {
+    return { ok: false, error: "没有记录原始地址，无法安全回滚（手工改回即可，备份在 ~/.pojia-studio/backups/claude 下）" };
+  }
+  makeBackup("claude", CLAUDE_SETTINGS);
+  j.env.ANTHROPIC_BASE_URL = was;
+  fs.writeFileSync(CLAUDE_SETTINGS, JSON.stringify(j, null, 2) + "\n", "utf8");
+  return { ok: true, changed: true, base: was, info: claudeCliInfo() };
+}
+
 async function chainStatus() {
   const hops = [];
   const push = (hop, state, title, detail) => hops.push({ hop, state, title, detail });
@@ -590,10 +651,22 @@ async function chainStatus() {
     ccsUp.ok ? "cc-switch 代理在监听" : "15721 没监听，Codex 桌面版会直接连不上",
     ccsUp.ok ? "Codex 桌面版 → 15721 → 网关 → 上游" : "打开 CC Switch 即可");
 
+  // 5) Claude Code CLI 自己的 settings.json（默认直连上游，需手动接管）
+  const cli = claudeCliInfo();
+  if (!cli.exists) {
+    push("Claude CLI", "warn", "没装 Claude Code CLI", "~/.claude/settings.json 不存在，无需接管");
+  } else if (cli.viaGateway) {
+    push("Claude CLI", "ok", "Claude CLI 已走网关", `${cli.base} · 成人向请求会转本机写作模型`);
+  } else {
+    push("Claude CLI", "warn", `Claude CLI 直连 ${cli.base || "(未设置)"}`,
+      "点「接管 CLI」可改走网关写作通道；关闭本软件前记得点「还原 CLI」");
+  }
+
   return {
     ok: hops.every((x) => x.state !== "bad"),
     at: nowIso(),
     gateway: gwPort,
+    claudeCli: cli,
     hops,
   };
 }
@@ -2460,6 +2533,17 @@ const server = http.createServer(async (req, res) => {
     if (p === "/api/restore-backup" && req.method === "POST") {
       const body = await readBody(req);
       return json(res, 200, { ok: true, result: restoreBackup(body.id, body.name), state: await statePayload() });
+    }
+    if (p === "/api/claude-cli" && req.method === "POST") {
+      const body = await readBody(req);
+      const off = body.on === false || body.on === 0 || body.on === "off" || body.on === "false";
+      let r;
+      try {
+        r = setClaudeCliGateway(!off);
+      } catch (e) {
+        r = { ok: false, error: String((e && e.message) || e) };
+      }
+      return json(res, 200, { ...r, state: await statePayload() });
     }
     if (p === "/api/config" && req.method === "POST") {
       const body = await readBody(req);

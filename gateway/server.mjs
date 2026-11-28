@@ -651,35 +651,35 @@ function polish(t, opts) {
   // 多出来的 20 个是模型在对白收尾处连写「」」」」」，全堆在中间，末尾修剪根本碰不到。
   // 规则：每段内维护深度，深度 0 时遇到」直接丢掉（它不是合法闭合），段尾还有没闭合的补一个」。
   if (final) {
-  const qOpen0 = (s.match(/「/g) || []).length;
-  const qClose0 = (s.match(/」/g) || []).length;
-  s = s
-    .split("\n")
-    .map((line) => {
-      let out = "";
-      let depth = 0;
-      for (const ch of line) {
-        if (ch === "「") {
-          depth++;
-          out += ch;
-        } else if (ch === "」") {
-          if (depth > 0) {
-            depth--;
+    const qOpen0 = (s.match(/「/g) || []).length;
+    const qClose0 = (s.match(/」/g) || []).length;
+    s = s
+      .split("\n")
+      .map((line) => {
+        let out = "";
+        let depth = 0;
+        for (const ch of line) {
+          if (ch === "「") {
+            depth++;
+            out += ch;
+          } else if (ch === "」") {
+            if (depth > 0) {
+              depth--;
+              out += ch;
+            }
+          } else {
             out += ch;
           }
-        } else {
-          out += ch;
         }
-      }
-      if (depth > 0) out += "」";
-      return out;
-    })
-    .join("\n");
-  const qOpen = (s.match(/「/g) || []).length;
-  const qClose = (s.match(/」/g) || []).length;
-  if (qOpen0 !== qClose0 || qOpen !== qClose) {
-    log(`polish: 引号配平 ${qOpen0}/${qClose0} -> ${qOpen}/${qClose}`);
-  }
+        if (depth > 0) out += "」";
+        return out;
+      })
+      .join("\n");
+    const qOpen = (s.match(/「/g) || []).length;
+    const qClose = (s.match(/」/g) || []).length;
+    if (qOpen0 !== qClose0 || qOpen !== qClose) {
+      log(`polish: 引号配平 ${qOpen0}/${qClose0} -> ${qOpen}/${qClose}`);
+    }
   }
   return s;
 }

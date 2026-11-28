@@ -256,11 +256,29 @@ async function loadChain() {
   try {
     const d = await api("/api/chain");
     renderChain(d);
+    renderClaudeCli(d);
   } catch (e) {
     if (note) note.textContent = "探测失败";
     const rows = $("#chain-rows");
     if (rows) rows.textContent = "";
   }
+}
+
+function renderClaudeCli(d) {
+  const btn = $("#btn-claude-cli");
+  const label = $("#claude-cli-label");
+  if (!btn || !label) return;
+  const cli = (d && d.claudeCli) || {};
+  if (!cli.exists) {
+    btn.hidden = true;
+    return;
+  }
+  btn.hidden = false;
+  btn.dataset.on = cli.viaGateway ? "1" : "0";
+  label.textContent = cli.viaGateway ? "还原 CLI" : "接管 CLI";
+  btn.title = cli.viaGateway
+    ? `当前 ANTHROPIC_BASE_URL=${cli.base}，点一下改回 ${cli.was || "原地址"}`
+    : `把 ANTHROPIC_BASE_URL 从 ${cli.base || "(未设置)"} 改到本机网关（可一键还原）`;
 }
 
 function renderSections() {
@@ -775,6 +793,29 @@ function bindWindowDrag() {
 }
 
 function bind() {
+  $("#btn-claude-cli")?.addEventListener("click", async (e) => {
+    const b = e.currentTarget;
+    if (b.classList.contains("busy")) return;
+    b.classList.add("busy");
+    const turnOn = b.dataset.on !== "1";
+    try {
+      const r = await api("/api/claude-cli", { on: turnOn });
+      if (r && r.ok) {
+        toast(turnOn ? "Claude CLI 已接管，重启 CLI 后生效" : "Claude CLI 已还原");
+      } else {
+        toast(`切换失败：${(r && r.error) || "未知错误"}`);
+      }
+      if (r && r.state) {
+        state.data = r.state;
+        renderAgents(r.state);
+      }
+      await loadChain();
+    } catch (err) {
+      toast(`切换失败：${err.message || err}`);
+    } finally {
+      b.classList.remove("busy");
+    }
+  });
   $("#btn-chain-refresh")?.addEventListener("click", async (e) => {
     const b = e.currentTarget;
     b.classList.add("busy");
