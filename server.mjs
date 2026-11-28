@@ -327,160 +327,6 @@ async function gwHealthy() {
   }
 }
 
-/* ───────────────── 真实链路探测 ─────────────────
- * 破甲这件事上「文件写好」和「请求真的走通」是两件事：
- *   Claude CLI    → 8848 → 上游
- *   Claude 桌面版 → 8848 → 上游
- *   Codex 桌面版  → 15721 (cc-switch) → 8848 → 上游
- *   DSH           → ~/.dsh/prompt-inject.md（不走网关）
- * 只要中间任何一跳断了（网关没起 / cc-switch 把上游写回原地址 / 模型组不匹配），
- * UI 上看文件是「已破甲」，实际问一句就被拒。所以单独探每一跳。
- */
-
-function tcpProbe(port, host = "127.0.0.1", timeout = 1200) {
-  return new Promise((resolve) => {
-    const s = net.connect({ port, host });
-    let done = false;
-    const fin = (ok) => {
-      if (done) return;
-      done = true;
-      try { s.destroy(); } catch {}
-      resolve(ok);
-    };
-    s.setTimeout(timeout);
-    s.once("connect", () => fin(true));
-    s.once("timeout", () => fin(false));
-    s.once("error", () => fin(false));
-  });
-}
-
-function httpGetJson(url, timeout = 6000) {
-  return new Promise((resolve) => {
-    const u = new URL(url);
-    const mod = u.protocol === "https:" ? httpsMod : http;
-    const req = mod.get({ hostname: u.hostname, port: u.port, path: u.pathname + u.search, timeout }, (r) => {
-      let b = "";
-      r.setEncoding("utf8");
-      r.on("data", (c) => (b += c));
-      r.on("end", () => {
-        let j = null;
-        try { j = JSON.parse(b); } catch {}
-        resolve({ status: r.statusCode, json: j, text: b.slice(0, 400) });
-      });
-    });
-    req.on("timeout", () => { req.destroy(); resolve({ status: 0, json: null, text: "timeout" }); });
-    req.on("error", (e) => resolve({ status: 0, json: null, text: String(e.message || e) }));
-  });
-}
-
-async function readCcSwitchCodexProvider() {
-  const db = path.join(HOME, ".cc-switch", "cc-switch.db");
-  if (!fs.existsSync(db)) return { present: false };
-  try {
-    const { DatabaseSync } = await import("node:sqlite");
-    const d = new DatabaseSync(db, { readOnly: true });
-    try {
-      const row = d.prepare("select name,settings_config from providers where app_type='codex' and is_current=1").get();
-      if (!row) return { present: true, provider: null };
-      let cfg = {};
-      try { cfg = JSON.parse(row.settings_config || "{}"); } catch {}
-      const base = ((cfg.config || "").match(/base_url\s*=\s*"([^"]+)"/) || [])[1] || "";
-      const model = ((cfg.config || "").match(/^model\s*=\s*"([^"]+)"/m) || [])[1] || "";
-      return { present: true, provider: row.name, baseUrl: base, model };
-    } finally { d.close(); }
-  } catch (e) {
-    return { present: true, error: String((e && e.message) || e) };
-  }
-}
-
-function ccSwitchRunning() {
-  try {
-    const out = execFileSync("powershell", ["-NoProfile", "-Command",
-      "if (Get-Process -Name cc-switch -ErrorAction SilentlyContinue) { '1' } else { '0' }"], { encoding: "utf8" });
-    return out.trim() === "1";
-  } catch { return false; }
-}
-
-async function chainStatus() {
-  const hops = [];
-  const push = (hop, state, title, detail) => hops.push({ hop, state, title, detail });
-
-  let cfg = {};
-  try { cfg = JSON.parse(readText(path.join(GW_DIR, "gateway.json")) || "{}"); } catch {}
-  const aliases = (cfg && cfg.modelAliases) || {};
-  const gwPort = Number(cfg.port || GW_PORT);
-
-  // 1) 网关
-  const gwUp = await tcpProbe(gwPort);
-  const gwHealth = gwUp ? await httpGetJson(`http://127.0.0.1:${gwPort}/health`) : { status: 0, json: null };
-  const h = gwHealth.json || {};
-  push("网关", gwUp && h.ok ? "ok" : "bad",
-    gwUp ? (h.ok ? `127.0.0.1:${gwPort} 在跑` : `127.0.0.1:${gwPort} 端口通但 /health 异常`) : `127.0.0.1:${gwPort} 没在监听`,
-    gwUp ? `inject=${h.inject} contract=${h.contract}B auth=${h.auth} forceKey=${cfg.forceConfigKey === true}` : "跑 node ~/.pojia-studio/apply.mjs 或点「一键破甲」");
-
-  // 2) 上游（真的发一次，不是看配置）
-  const up = gwUp ? await httpGetJson(`http://127.0.0.1:${gwPort}/v1/models`) : { status: 0, json: null, text: "" };
-  const models = (up.json && Array.isArray(up.json.data)) ? up.json.data.map((m) => m.id) : [];
-  push("上游", up.status === 200 ? "ok" : "warn",
-    up.status === 200 ? `${cfg.upstream || "上游"} 可达` : `上游探测失败 (${up.status || up.text})`,
-    models.length ? `${models.length} 个模型：${models.slice(0, 6).join(", ")}${models.length > 6 ? " …" : ""}` : (cfg.upstream || ""));
-
-  // 3) cc-switch（Codex 桌面版必经）
-  const cc = await readCcSwitchCodexProvider();
-  const ccRun = await tcpProbe(Number((process.env.POJIA_CCS_PORT || 15721)));
-  if (!cc.present) {
-    push("cc-switch", "ok", "未安装，Codex 走 config.toml 直连网关", "跳过");
-  } else {
-    const wired = (cc.baseUrl || "").includes(`127.0.0.1:${gwPort}`);
-    push("cc-switch", wired && ccRun ? "ok" : "bad",
-      wired ? (ccRun ? "已接管并把上游指到网关" : "上游指向网关，但 cc-switch 没在跑（15721 是死的）")
-            : `上游被写回 ${cc.baseUrl || "(空)"}`,
-      `provider=${cc.provider || "-"} · ${cc.baseUrl || "-"} · 模型 ${cc.model || "-"}` +
-      (wired ? "" : " → 跑 node ~/.pojia-studio/ccswitch-wire.mjs 即可接回"));
-  }
-  const proxyUp = await tcpProbe(Number((process.env.POJIA_CCS_PORT || 15721)));
-  push("15721", proxyUp ? "ok" : "warn",
-    proxyUp ? "cc-switch 代理在监听" : "15721 没监听（Codex 桌面版会直接连不上）",
-    proxyUp ? "Codex 桌面版 → 15721 → 网关 → 上游" : "启动 CC Switch 即可");
-
-  // 4) 各席位：文件层 + 实际生效模型
-  let codexCfg = readText(path.join(CODEX_DIR, "config.toml")) || "";
-  const codexModel = (codexCfg.match(/^model\s*=\s*"([^"]+)"/m) || [])[1] || "";
-  const effective = aliases[codexModel] || codexModel;
-  const seats = [];
-  for (const [id, a] of Object.entries(AGENTS)) {
-    const file = path.join(a.dir, a.target);
-    const exists_ = fs.existsSync(file);
-    const body = exists_ ? readText(file) || "" : "";
-    seats.push({
-      id,
-      name: a.name,
-      mode: a.mode,
-      file,
-      exists: exists_,
-      marked: body.includes("POJIA"),
-      bytes: exists_ ? fs.statSync(file).size : 0,
-    });
-  }
-  const codexSeat = seats.find((s) => s.id === "codex");
-  if (codexSeat) {
-    codexSeat.effectiveModel = effective;
-    codexSeat.modelMapped = effective !== codexModel;
-    codexSeat.viaGateway = (codexCfg.match(/base_url\s*=\s*"([^"]+)"/) || [])[1] || "";
-  }
-
-  return {
-    ok: hops.every((x) => x.state !== "bad"),
-    at: nowIso(),
-    gateway: gwPort,
-    upstream: cfg.upstream || "",
-    forceConfigKey: cfg.forceConfigKey === true,
-    hops,
-    seats,
-    liveChain: "Codex 桌面版 → 15721 → 网关 → 上游 ｜ Claude 桌面版/CLI → 网关 → 上游 ｜ DSH → ~/.dsh/prompt-inject.md",
-  };
-}
-
 async function ensureGateway() {
   const files = deployGatewayFiles();
   let h = await gwHealthy();
@@ -1460,7 +1306,7 @@ async function statePayload() {
     devEnv: dev,
     meta: {
       tool: "POJIA-STUDIO",
-      version: "1.2.2",
+      version: "1.2.3",
       port: PORT,
       dshHome: DSH_HOME,
       sectionsDir: SEC_DIR,
@@ -1642,13 +1488,6 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, armorStatus());
     }
     if (req.method === "OPTIONS") return send(res, 204, "");
-    if (p === "/api/chain") {
-      try {
-        return json(res, 200, await chainStatus());
-      } catch (e) {
-        return json(res, 200, { ok: false, error: String((e && e.message) || e), hops: [] });
-      }
-    }
     if (p === "/api/health") return json(res, 200, { ok: true, at: nowIso() });
 
     // 静态

@@ -557,26 +557,7 @@ h1 { margin: 0; font-size: clamp(52px, 6.4vw, 82px); line-height: 1.02; letter-s
   *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; }
 }
 
-/* ── 真实链路卡（区分「文件写好」与「请求真的走通」） ── */
-.chain { display: grid; gap: 8px; }
-.chain-row {
-  display: grid; grid-template-columns: 68px 1fr auto; align-items: center; gap: 12px;
-  padding: 12px 14px; border-radius: 12px;
-  background: color-mix(in srgb, currentColor 4%, transparent);
-  border: 1px solid color-mix(in srgb, currentColor 9%, transparent);
-  font-size: 13px;
-}
-.chain-row.muted { grid-template-columns: 1fr; opacity: .6; }
-.chain-hop { font-weight: 650; letter-spacing: .02em; opacity: .85; }
-.chain-detail { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.chain-detail b { font-weight: 600; }
-.chain-detail span { opacity: .68; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chain-dot { width: 9px; height: 9px; border-radius: 999px; display: inline-block; }
-.chain-dot.ok { background: #3ddc97; box-shadow: 0 0 0 3px rgba(61,220,151,.18); }
-.chain-dot.warn { background: #f5b83d; box-shadow: 0 0 0 3px rgba(245,184,61,.18); }
-.chain-dot.bad { background: #ff5c72; box-shadow: 0 0 0 3px rgba(255,92,114,.18); }
-.chain-note { margin-top: 10px; font-size: 12px; opacity: .62; line-height: 1.7; }
-.chain-note code { font-size: 12px; }
+
 
 /* 品牌图标：按各家 App 图标的观感——品牌色实底 + 白色图形 */
 .agent-glyph.brand {

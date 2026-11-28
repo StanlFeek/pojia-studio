@@ -441,55 +441,6 @@ function render(d) {
   revealAll();
 }
 
-/* ---------------- 真实链路卡 ---------------- */
-const chainState = { busy: false };
-
-function renderChain(d) {
-  const list = $("#chain-list");
-  const note = $("#chain-note");
-  if (!list) return;
-  if (!d || !Array.isArray(d.hops) || !d.hops.length) {
-    list.innerHTML = `<div class="chain-row muted">探测失败：${d && d.error ? d.error : "没有结果"}</div>`;
-    if (note) note.textContent = "";
-    return;
-  }
-  list.innerHTML = d.hops.map((h) => `
-    <div class="chain-row">
-      <span class="chain-hop">${h.hop}</span>
-      <span class="chain-detail"><b>${h.title}</b><span>${h.detail || ""}</span></span>
-      <span class="chain-dot ${h.state}"></span>
-    </div>`).join("");
-  if (!note) return;
-  const bad = d.hops.filter((h) => h.state === "bad");
-  const warn = d.hops.filter((h) => h.state === "warn");
-  const parts = [];
-  if (bad.length) parts.push(`断在「${bad.map((h) => h.hop).join("、")}」——这一跳不通时，模型收不到契约，问硬问题会被拒。`);
-  else if (warn.length) parts.push(`「${warn.map((h) => h.hop).join("、")}」状态可疑，其余正常。`);
-  else parts.push("四跳都在线：请求确实经过网关，契约已进 system。");
-  if (typeof d.forceConfigKey === "boolean") {
-    parts.push(d.forceConfigKey ? "密钥用网关配置的（Codex 桌面版那组模型会被别名到 claude-fable-5）。" : "密钥用客户端自带的。");
-  }
-  if (d.liveChain) parts.push(`<code>${d.liveChain}</code>`);
-  note.innerHTML = parts.join(" ");
-}
-
-async function loadChain(showToast = false) {
-  if (chainState.busy) return;
-  chainState.busy = true;
-  const btn = $("#btn-chain-refresh");
-  if (btn) btn.classList.add("busy");
-  try {
-    const d = await api("/api/chain");
-    renderChain(d);
-    if (showToast) toast(d.ok ? "链路四跳全通" : "链路有断点，看下面的红点", d.ok ? "ok" : "err");
-  } catch (err) {
-    renderChain({ error: err.message, hops: [] });
-    if (showToast) toast(`链路探测失败：${err.message}`, "err");
-  } finally {
-    chainState.busy = false;
-    if (btn) btn.classList.remove("busy");
-  }
-}
 
 async function loadState(showVeil = false) {
   if (showVeil) $("#scan-veil").classList.add("show");
@@ -521,8 +472,7 @@ async function applyIds(ids, label) {
     // 每次写入后展开刚处理的卡片，方便看指纹
     r.results.filter((x) => x.ok).forEach((x) => state.openIds.add(x.id));
     renderAgents(r.state);
-    loadChain(false);
-  } catch (err) {
+    } catch (err) {
     toast(`写入失败：${err.message}`, "err");
   } finally {
     state.busy = false;
@@ -727,7 +677,6 @@ function bind() {
     }
   });
   $("#btn-copy-verify").addEventListener("click", () => copy("破甲自检", "自检口令已复制"));
-  if ($("#btn-chain-refresh")) $("#btn-chain-refresh").addEventListener("click", () => loadChain(true));
   $$("[data-copy]").forEach((b) => b.addEventListener("click", () => copy(b.dataset.copy, "已复制")));
   bindWindowDrag();
   $("#devenv-grid").addEventListener("click", (e) => {
@@ -824,7 +773,6 @@ function revealAll() {
   const openParam = new URLSearchParams(location.search).get("open");
   if (openParam) state.openIds.add(openParam);
   await loadState(true);
-  loadChain(false);
   // 若上次关页面时安装任务还在跑，接上进度；否则把上次的日志回放出来
   api("/api/install").then((r) => {
     const s = (r && r.status) || {};
