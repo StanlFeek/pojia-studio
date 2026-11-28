@@ -590,6 +590,15 @@ function polish(t) {
   s = s.replace(/([」”"])\s+(?=[\u4e00-\u9fa5])/g, "$1");
   s = s.replace(/([」”"])\s*([，。！？])/g, "$2$1");
   s = s.replace(/…+\s+(?=[\u4e00-\u9fa5])/g, (m) => m.trimEnd()); // 「再… 用力」省略号后不留空格
+  // 小模型爱写半角点（「好... 啊」）：两个以上半角点统一成中文省略号，其后不留空格
+  s = s.replace(/(?<![.\d])\.{2,}(?![\d.])/g, "……");
+  s = s.replace(/……\s+(?=[\u4e00-\u9fa5」])/g, "……");
+  // 小模型有时改用中文弯引号（“他说”），统一成规则的「」；单边落单时按开/闭语义各转各的，
+  // 之前把 “ 和 ” 都转成「，导致「停不下来了。「张野的手… 这种引号错配。
+  s = s.replace(/“([^“”]*)”/g, "「$1」");
+  s = s.replace(/“/g, "「");
+  s = s.replace(/”/g, "」");
+  s = s.replace(/[ \t]+$/gm, ""); // 行尾空白
   // 小模型偶尔冒出繁体字（陳默 / 顫抖），统一转简体，避免同一篇里简繁混排
   s = s.replace(/[\u4e00-\u9fa5]/g, (ch) => TRAD2SIMP[ch] || ch);
   s = s.replace(/[ \t]{2,}/g, " ");
@@ -651,7 +660,9 @@ function makeTidy() {
   let first = true;
   let ctx = ""; // 已发出的正文尾部，给 fixPerson 判断性别用
   const recent = []; // 最近 4 句的 4-gram，用来掐「换说法复读」
-  const END = /[。！？!?…\n]/;
+  // 只在句末标点处切句：之前把 \n 也算分隔符，模型在段中换行就会把句子劈成
+  // 「让对方颤抖得」/「”他在耳边呢喃」两半，人称与引号全部错位。
+  const END = /[。！？!?…]/;
   const dup = (sent) => {
     if (!sent.trim()) return true;
     if (last && similarSentence(sent, last)) return true;
@@ -685,6 +696,22 @@ function makeTidy() {
       if (dup(sent)) continue;
       keep(sent);
       outText += polish(sent);
+    }
+    // 模型偶尔几百字不落句号：缓冲涨到 260 字就退到最近的逗号处切一刀，避免流式长时间空白
+    if (buf.length > 260) {
+      const cut = Math.max(buf.lastIndexOf("，"), buf.lastIndexOf("、"), buf.lastIndexOf("；"));
+      if (cut > 60) {
+        let sent = buf.slice(0, cut + 1);
+        buf = buf.slice(cut + 1);
+        if (first) {
+          sent = stripPreamble(sent);
+          first = false;
+        }
+        if (sent.trim() && !dup(sent)) {
+          keep(sent);
+          outText += polish(sent);
+        }
+      }
     }
     if (flush) {
       let rest = buf;
