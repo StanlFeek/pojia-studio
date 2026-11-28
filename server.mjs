@@ -884,12 +884,22 @@ async function installWriterOnce() {
   WRITER_INSTALL = { phase: "running", step: "检查已有文件", pct: 0, gotMb: 0, totalMb: 0, error: "", at: nowIso() };
   let f = writerFiles();
   const localExe = path.join(bin, "llama-server.exe");
-  // 别处（例如用户手工放的 D:\pojia-writer\bin）已经有能用的 exe，就先复制进来，
-  // 省掉 25 MB 下载；复制失败再走完整下载流程。
+  // 别处（例如用户手工放的 D:\pojia-writer\bin）已经有能用的 exe，就连同同目录的 DLL 一起复制，
+  // 省掉 25 MB 下载。注意：llama-server.exe 依赖 ggml.dll / llama.dll / mtmd.dll 等，
+  // 只拷 exe 会装出「有文件但起不来」的半残运行时装（曾经踩过），所以这里整目录拷。
   if (!exists(localExe) && f.exe && exists(f.exe)) {
     WRITER_INSTALL = { ...WRITER_INSTALL, step: "复用已有运行时", pct: 40 };
     try {
-      fs.copyFileSync(f.exe, localExe);
+      const srcDir = path.dirname(f.exe);
+      let n = 0;
+      for (const e of fs.readdirSync(srcDir, { withFileTypes: true })) {
+        if (!e.isFile()) continue;
+        try {
+          fs.copyFileSync(path.join(srcDir, e.name), path.join(bin, e.name));
+          n += 1;
+        } catch {}
+      }
+      WRITER_INSTALL = { ...WRITER_INSTALL, step: `复用已有运行时（${n} 个文件）`, pct: 45 };
     } catch {}
   }
   if (!exists(localExe)) {
@@ -987,12 +997,33 @@ function syncWritingConfig() {
   }
   const up = `${WRITER_BASE}/v1`;
   const mine = !cfg.upstream || /127\.0\.0\.1:11434|localhost:11434/.test(String(cfg.upstream));
+  let changed = false;
   if (mine && (cfg.upstream !== up || cfg.enabled !== true)) {
     cfg.upstream = up;
     cfg.enabled = true;
+    changed = true;
+  }
+  // 关键：写作提示词本身也在升级（1.3.3 把旧的「16 条编号硬性规则」换成正向祈使段落——
+  // 旧规则会被 7B 当成条款引用，一遇到「3000 字」这类要求就直接拒答）。
+  // 只同步本机写手用户；用户自己改过上游、或显式写了 keepSystem，就不碰。
+  if (mine && cfg.keepSystem !== true) {
+    let def = null;
+    try {
+      def = JSON.parse(readText(path.join(SRC_GW_DIR, "writing.json")) || "null");
+    } catch {}
+    const rev = def && typeof def.rev === "number" ? def.rev : 0;
+    const curRev = typeof cfg.rev === "number" ? cfg.rev : 0;
+    if (def && def.system && (curRev < rev || !cfg.system || cfg.system.length < 60)) {
+      cfg.system = def.system;
+      cfg.maxTokens = def.maxTokens || cfg.maxTokens;
+      cfg.rev = rev;
+      changed = true;
+    }
+  }
+  if (changed) {
     try {
       fs.writeFileSync(dst, JSON.stringify(cfg, null, 2), "utf8");
-      console.log("[pojia] writing.json -> " + up);
+      console.log("[pojia] writing.json 已同步 rev=" + cfg.rev + " -> " + cfg.upstream);
     } catch {}
   }
   return cfg;
@@ -1028,11 +1059,18 @@ async function ensureWriterOnce() {
   try {
     const child = spawn(
       f.exe,
-      // 线程数：实测 12 线程空载最快（5.86 tok/s），但用户机器上总有壁纸/浏览器/杀毒在抢核，
-      // 满载时 12 线程会互相挤压掉到 3.3 tok/s；固定 8 线程在同样负载下稳定 4.9 tok/s。
-      ["-m", f.model, "--host", "127.0.0.1", "--port", String(WRITER_PORT), "-c", "4096",
-        "-t", String(Math.max(4, Math.min(8, Math.floor(os.cpus().length / 2)))),
-        "-fa", "on", "--jinja", "-ngl", "0", "--no-warmup", "--no-webui"],
+      // 线程数与 KV 缓存：本轮实测（200 token、真实负载、i5-13500H 12C16T）
+      //   t=8  无量化 KV → 4.81/4.96/4.94
+      //   t=10 + q8_0 KV → 5.29/5.45/5.46
+      //   t=12 + q8_0 KV → 5.85/6.00/5.94  ← 最快且三轮稳定
+      //   t=14 + q8_0 KV → 3.61/3.72/3.73（超过物理核数，线程互相踩）
+      // 未量化 KV 时 t=12 会掉到 3.3，量化后不再抖，所以用「min(12, 核数-4)」而不是核数一半。
+      // -c 8192：3000 字正文（约 2400 token）+ 续写时回喂全文，4096 会在第二轮就把上下文顶满；
+      // q8_0 KV 下 8192 上下文只多占约 240 MB，i5-13500H/16G 完全吃得下，实测出字速度不降。
+      ["-m", f.model, "--host", "127.0.0.1", "--port", String(WRITER_PORT), "-c", "8192",
+        "-t", String(Math.max(8, Math.min(12, os.cpus().length - 4))),
+        "-fa", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
+        "--jinja", "-ngl", "0", "--no-warmup", "--no-webui"],
       { detached: true, stdio: ["ignore", out, out], windowsHide: true }
     );
     child.unref();
