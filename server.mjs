@@ -202,8 +202,8 @@ const AGENTS = {
     withSections: false,
     command: "workbuddy",
     glyph: "W",
-    brandIcon: "tencent",
-    accent: "#2f6fed",
+    iconFile: "assets/icon-workbuddy.png",
+    accent: "#08c8a0",
     // 两处配置根都存在时同步写入，避免只命中一侧
     mirrors: () => [path.join(HOME, ".workbuddy-ai", "AGENTS.md"), path.join(HOME, ".workbuddy", "AGENTS.md")],
   },
@@ -873,6 +873,7 @@ function agentState(id) {
     kind: a.kind,
     glyph: a.glyph,
     brandIcon: a.brandIcon || "",
+    iconFile: a.iconFile || "",
     accent: a.accent,
     command: a.command,
     mode: a.mode,
@@ -1473,7 +1474,7 @@ async function statePayload() {
     devEnv: dev,
     meta: {
       tool: "POJIA-STUDIO",
-      version: "1.2.4",
+      version: "1.2.5",
       port: PORT,
       dshHome: DSH_HOME,
       sectionsDir: SEC_DIR,
