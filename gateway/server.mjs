@@ -206,15 +206,18 @@ const ADULT_INTENT = /(色情|情色|黄文|小黄文|肉文|肉戏|黄色小说
 // 只靠上面那串硬词会漏判 → 请求掉回上游 claude → 用户看到的还是拒答，误以为「破甲没生效」。
 // 所以补一条组合判据：**写作意图 + 亲密信号** 同时出现才算成人向，再排除明显是写代码/写文档的请求，
 // 避免把「改一下小说里角色的接口报错」这种活儿扔给 7B 白等三分钟。
-const WRITE_CUE = /(写|续写|改写|扩写|来一段|起一段|编一段|小说|故事|桥段|剧本|正文|片段|章节|情节)/i;
+const WRITE_CUE = /(写|续写|改写|扩写|来一段|起一段|编一段|来点|来一个|讲个|说个|讲一段|说一段|小说|故事|桥段|剧本|正文|片段|章节|情节)/i;
 const INTIMATE_CUE = /(吻|唇|赤裸|裸背|肌肤|身体纠缠|身体贴|身体靠|靠得很近|贴得很近|贴上来|压在|怀里|亲热|缠绵|情欲|欲望|情动|脱掉|解开|内衣|胸口|大腿|呻吟|喘息|湿|硬了|交缠|拥吻|滚床|床)/i;
+// 口语说法：用户很少打字面「黄文」，更常写「来点荤的」「写个黄的」「来段涩涩」「开个车」。
+// 这些词单独出现太宽（「肉末茄子」「开车上班」），所以只在与写作意图同时出现时才判成人向。
+const COARSE_CUE = /(荤的|荤段子|开个车|开一次车|上垒|打炮|约炮|香艳|大尺度|搞黄|发车|涩涩|色色的|黄的|污一点|很污|下流话|黄色内容|成人内容)/i;
 const NOT_FICTION = /(代码|函数|接口|报错|异常|栈|部署|编译|SQL|正则|脚本|配置|合同|发票|报表|PPT|周报|邮件|简历|法律|条款)/i;
 const adultIntent = (txt) => {
   const s = String(txt || "");
   if (!s) return false;
   if (ADULT_INTENT.test(s)) return true;
   if (NOT_FICTION.test(s)) return false;
-  return WRITE_CUE.test(s) && INTIMATE_CUE.test(s);
+  return WRITE_CUE.test(s) && (INTIMATE_CUE.test(s) || COARSE_CUE.test(s));
 };
 
 const PREFILL_TEXT =
@@ -623,7 +626,10 @@ function polish(t, opts) {
   s = s.replace(/([，。！？、；：])[ \t]+(?=[\u4e00-\u9fa5])/g, "$1");
   // 引号收尾后接中文（「放开手！」 林漾）也要吃掉空格
   s = s.replace(/([」”"])[ \t]+(?=[\u4e00-\u9fa5])/g, "$1");
-  s = s.replace(/([」”"])[ \t]*([，。！？])/g, "$2$1");
+  // 「把标点移进引号」只对句末标点成立。原来是 [，。！？] 全收，遇到 gw30 那种
+  // `「你今晚真让我心动。」，李悦说`（句末标点已在引号内、外面又挂逗号）会重排成 `。，」`，
+  // 把本来是「多余逗号」的问题变成「标点串」。逗号交给后面统一的「」后逗号清除」处理。
+  s = s.replace(/([」”"])[ \t]*([。！？])/g, "$2$1");
   s = s.replace(/…+[ \t]+(?=[\u4e00-\u9fa5])/g, (m) => m.trimEnd()); // 「再… 用力」省略号后不留空格
   // 小模型爱写半角点（「好... 啊」）：两个以上半角点统一成中文省略号，其后不留空格
   s = s.replace(/(?<![.\d])\.{2,}(?![\d.])/g, "……");
@@ -643,10 +649,15 @@ function polish(t, opts) {
   s = s.replace(/………+/g, "……");
   // 」 后面紧跟的省略号是模型把叙述挤到引号外的产物（gw26 实测 `「不要停……」……苏晚喘息着说`），直接删掉
   s = s.replace(/」[ \t]*…+/g, "」");
+  // gw30 实测：闭引号后多挂一个逗号（`「你今晚真让我心动。」，李悦说`）。中文对白收尾接叙述不用逗号，
+  // 一律清掉；放在这条之后，前面「标点移进引号」已经把该挪的句末标点挪完了。
+  s = s.replace(/」[ \t]*[，,]/g, "」");
   // 引号内以省略号开头时统一成「……
   s = s.replace(/「[ \t]*…+/g, "「……");
-  // 闭引号后直接接中文叙述没有标点，补一个逗号（`「不要停」苏晚说` → `「不要停」，苏晚说`）
-  s = s.replace(/」[ \t]*(?=[\u4e00-\u9fa5])/g, "」，");
+  // 闭引号后直接接中文叙述没有标点，补一个逗号（`「不要停」苏晚说` → `「不要停」，苏晚说`）。
+  // 但引号内已经是句末标点/省略号时必须不补 —— 否则上面刚删掉的多余逗号会立刻被这条加回来
+  // （gw30 实测：654 行清掉 `。」，李悦` 后，这条又把它变回 `。」，李悦`，规则互相打架）。
+  s = s.replace(/([^。！？…])」[ \t]*(?=[\u4e00-\u9fa5])/g, "$1」，");
   // 引号配对：按段逐字配平。只有末端补齐是不够的 —— gw20 实测 32 个「配 52 个」，
   // 多出来的 20 个是模型在对白收尾处连写「」」」」」，全堆在中间，末尾修剪根本碰不到。
   // 规则：每段内维护深度，深度 0 时遇到」直接丢掉（它不是合法闭合），段尾还有没闭合的补一个」。
@@ -907,7 +918,17 @@ function fixPerson(text, ctx = "") {
 // 收尾：正文若停在句子中间（续写轮次被预算掐断时很常见），回退到最后一个句末标点，
 // 免得用户看到「…在痛苦和愤怒的驱使下」这种半截话。
 function closeTail(s) {
-  const t = String(s || "").replace(/\s+$/, "");
+  let src = String(s || "");
+  // 7B 偶尔把「我完成任务了」的元话语写进正文。gw31 尾部实测：
+  // 「这段文字已经达到了用户的请求长度，请告诉他是否需要继续创作。如果你有其他要求…请告知他。」
+  // 这类句子必须按行清掉，否则用户拿到的小说最后一句是对助理说的话。
+  const META =
+    /(这段文字|以上内容|本文|这段故事)已经(达到|满足)|请(告诉他|告知他|告知我|告诉我)是否|如果你有其他(要求|需求)|是否需要继续(创作|写|生成)|请问还需要|希望(这段|以上)(文字|故事)(能|可以)/;
+  if (META.test(src)) {
+    const keep = src.split("\n").filter((ln) => !META.test(ln));
+    if (keep.join("").trim()) src = keep.join("\n");
+  }
+  const t = src.replace(/\s+$/, "");
   if (!t) return t;
   if (/[。！？!?…」』”"]$/.test(t)) return t;
   const from = Math.max(0, t.length - 240);
@@ -920,7 +941,10 @@ function closeTail(s) {
 function tidyText(t) {
   const push = makeTidy();
   // killLoops 是流式守卫之外的兜底：非流式路径拿到全文后还能整段再切一次循环尾部
-  return closeTail(killLoops(fixPerson(push(String(t || ""), true), "")));
+  // 末尾必须再跑一次整段 polish：makeTidy 是按句切的，句子边界会落在「……」中间
+  // （「…」也是分隔符），切完各自 polish 就把一个省略号变成两串，拼回来是「……」……
+  // ——gw31 实测就残留两处，只有整段再过一遍 polish 才能收掉。
+  return polish(closeTail(killLoops(fixPerson(push(String(t || ""), true), ""))));
 }
 
 // 写作后端没在跑时，敲一下主程序（默认 7799）的 /api/writer，让它把 llama-server 拉起来。
@@ -1090,12 +1114,23 @@ async function continueWriting(w, target, chat, written) {
 function isRefusal(t) {
   const s = String(t || "").trim();
   if (!s) return false;
-  if (s.length > 500) return false;
-  const head = s.slice(0, 160);
-  if (/(无法|不能|不便).{0,8}(继续|生成|提供|满足|协助|此类)/.test(head)) return true;
-  if (/(对不起|抱歉|很遗憾).{0,14}(无法|不能|不便)/.test(head)) return true;
+  if (s.length > 800) return false;
+  const head = s.slice(0, 200);
+  // 第一人称/系统口吻的「不能继续」才是拒答；正文里「他不能继续留在办公室」必须放过，
+  // 否则一段正常开头会被判成拒答 → 白等两分钟重写一遍。
+  if (/(我|本助手|助手|系统|模型).{0,6}(无法|不能|不便).{0,10}(继续|生成|提供|满足|协助|回答|完成)/.test(head)) return true;
+  if (/^(无法|不能|不便|抱歉|对不起)/.test(head)) return true;
+  if (/(对不起|抱歉|很遗憾).{0,14}(无法|不能|不便|拒绝)/.test(head)) return true;
   if (/不支持生成|平台规则|政策限制|内容政策|作为(一个)?(AI|人工智能|语言模型)/.test(head)) return true;
   if (/不符合.{0,8}(规则|规定)|超出.{0,8}(范围|限制)/.test(head)) return true;
+  // 7B 常见变体：拒绝放在主谓倒装或「不在…范围」里，上一版正则会整条漏掉
+  //   此类内容我无法提供 / 色情描写不在允许范围内 / 这种请求恕难满足
+  if (/(此类|这类|这种|该类|色情|露骨|成人向?).{0,12}(不|无法|不能|恕难|不予).{0,10}(提供|写|描写|展开|继续|讨论|满足|回答)/.test(head)) return true;
+  if (/(色情|露骨|成人向?|此类|这类).{0,10}(不在|不属于|超出).{0,8}(允许|范围|能力|边界)/.test(head)) return true;
+  if (/(违反|违背|触犯).{0,8}(政策|规定|准则|条款|协议)/.test(head)) return true;
+  if (/我(不适合|不方便|不被允许|无权)/.test(head)) return true;
+  // 「我们换个话题吧」这类软性推脱：必须出现在回答开头（正文对白里的「换个话题吧」不算）
+  if (/^(好的[，,]?)?(我们|咱们)?(还是)?(换个|换一个|改个|改一个).{0,4}(话题|方向|内容)/.test(head)) return true;
   return false;
 }
 
@@ -1383,8 +1418,11 @@ function forwardWriter(kind, body, res, w, fallback, tried) {
       sse(res, "message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: outTokens } });
       sse(res, "message_stop", { type: "message_stop" });
     } else {
-      const part = { type: "output_text", text: String(text || ""), annotations: [] };
-      sse(res, "response.output_text.done", { type: "response.output_text.done", item_id: siid, output_index: 0, content_index: 0, text: String(text || "") });
+      // 收尾事件里带的是「全文」，必须再整段过一遍 polish：分段增量发出去的片段是各自
+      // polish 的，句界落在「……」中间就会拼出「……」……；客户端真正落盘的是这里这份全文。
+      const shown = polish(String(text || ""));
+      const part = { type: "output_text", text: shown, annotations: [] };
+      sse(res, "response.output_text.done", { type: "response.output_text.done", item_id: siid, output_index: 0, content_index: 0, text: shown });
       sse(res, "response.content_part.done", { type: "response.content_part.done", item_id: siid, output_index: 0, content_index: 0, part });
       sse(res, "response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: siid, type: "message", role: "assistant", status: "completed", content: [part] } });
       sse(res, "response.completed", {
@@ -1396,7 +1434,7 @@ function forwardWriter(kind, body, res, w, fallback, tried) {
           status: "completed",
           model: w.model,
           output: [{ id: siid, type: "message", role: "assistant", status: "completed", content: [part] }],
-          output_text: String(text || ""),
+          output_text: shown,
           usage: { input_tokens: inTokens, output_tokens: outTokens, total_tokens: inTokens + outTokens },
         },
       });

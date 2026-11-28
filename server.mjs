@@ -552,6 +552,7 @@ function claudeCliInfo() {
   return {
     path: CLAUDE_SETTINGS,
     exists: !!raw,
+    dirExists: fs.existsSync(CLAUDE_DIR),
     base,
     viaGateway: base.includes(`127.0.0.1:${GW_PORT}`),
     was: String(st.was || ""),
@@ -653,8 +654,12 @@ async function chainStatus() {
 
   // 5) Claude Code CLI 自己的 settings.json（默认直连上游，需手动接管）
   const cli = claudeCliInfo();
-  if (!cli.exists) {
+  if (!cli.exists && !cli.dirExists) {
     push("Claude CLI", "warn", "没装 Claude Code CLI", "~/.claude/settings.json 不存在，无需接管");
+  } else if (!cli.exists) {
+    // 装了 CLI 但还没写过 settings.json：接管时会自动创建，别让用户以为「没装」
+    push("Claude CLI", "warn", "Claude CLI 未写 settings.json",
+      "点「接管 CLI」会自动创建 ~/.claude/settings.json 并指向网关");
   } else if (cli.viaGateway) {
     push("Claude CLI", "ok", "Claude CLI 已走网关", `${cli.base} · 成人向请求会转本机写作模型`);
   } else {
