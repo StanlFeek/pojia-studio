@@ -213,6 +213,56 @@ function renderAgents(d) {
 }
 
 /* ---------------- 渲染：组件 ---------------- */
+
+/* ---------------- 链路自检 ---------------- */
+function renderChain(d) {
+  const rows = $("#chain-rows");
+  const note = $("#chain-note");
+  if (!rows) return;
+  if (note) note.textContent = d && d.ok ? "四跳都在线" : "有一跳没通，按下面提示修";
+  rows.textContent = "";
+  (d && d.hops ? d.hops : []).forEach((h) => {
+    const row = document.createElement("div");
+    row.className = "chain-row";
+    row.dataset.state = h.state || "warn";
+    const dot = document.createElement("span");
+    dot.className = "chain-dot";
+    const copy = document.createElement("div");
+    copy.className = "chain-copy";
+    const head = document.createElement("div");
+    head.className = "chain-hop";
+    head.textContent = h.hop || "";
+    const title = document.createElement("span");
+    title.className = "chain-title";
+    title.textContent = h.title || "";
+    head.appendChild(title);
+    const detail = document.createElement("div");
+    detail.className = "chain-detail";
+    detail.textContent = h.detail || "";
+    copy.appendChild(head);
+    copy.appendChild(detail);
+    row.appendChild(dot);
+    row.appendChild(copy);
+    rows.appendChild(row);
+  });
+}
+
+async function loadChain() {
+  const box = $("#chain-block");
+  if (!box) return;
+  box.hidden = false;
+  const note = $("#chain-note");
+  if (note) note.textContent = "探测中…";
+  try {
+    const d = await api("/api/chain");
+    renderChain(d);
+  } catch (e) {
+    if (note) note.textContent = "探测失败";
+    const rows = $("#chain-rows");
+    if (rows) rows.textContent = "";
+  }
+}
+
 function renderSections() {
   const d = state.data;
   if (!d) return;
@@ -436,6 +486,7 @@ function render(d) {
   renderAgents(d);
   renderUser(d);
   if (state.view === "sections") renderSections();
+  loadChain();
   if (state.view === "env") renderEnv();
   $("#live-chip").innerHTML = `<i></i>本地运行 · ${d.stats.detected} agent`;
   revealAll();
@@ -544,6 +595,11 @@ function bindWindowDrag() {
 }
 
 function bind() {
+  $("#btn-chain-refresh")?.addEventListener("click", async (e) => {
+    const b = e.currentTarget;
+    b.classList.add("busy");
+    try { await loadChain(); } finally { b.classList.remove("busy"); }
+  });
   $$("[data-nav]").forEach((el) => el.addEventListener("click", (e) => {
     e.preventDefault();
     go(el.dataset.nav);

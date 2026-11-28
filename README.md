@@ -212,6 +212,19 @@ pojia-studio/
 
 > `payloads/` 里的文件名刻意不叫 `claude.md` / `AGENTS.md` —— 否则会被 DSH 当目录级指令自动注入。
 
+## 链路自检（四行状态）
+
+检测页底部有一张「链路自检」卡，四行分别回答四件事：
+
+| 行 | 看什么 | 红了怎么修 |
+|---|---|---|
+| 网关 | `127.0.0.1:8848` 是否在监听、`/health` 是否正常 | 启动网关：`node ~/.pojia-studio/gateway/server.mjs` |
+| 本机上游 | **这台电脑自己**配置的上游：Codex 的 `config.toml`、Claude 的 `settings.json`、cc-switch 当前 provider，逐个真连一次 | 连不上说明地址写错、服务没起或要代理 |
+| cc-switch | 有没有把 Codex 的 `base_url` 写回原地址（最常见的失效） | 打开 CC Switch 重新选一次供应商 |
+| 15721 | CC Switch 的代理解口是否在听 | 打开 CC Switch |
+
+「本机上游」只读使用者本机的配置，不读随包分发的 `gateway.json` —— 那是打包者的地址，与使用者无关。想刷新点右上角「重新探测」。
+
 ## 打不开：提示「无法写入缓存」
 
 v1.1.1 起不会再因为写不进缓存而打不开。数据目录（缓存、日志、WebView2 配置）按这个顺序自己找：

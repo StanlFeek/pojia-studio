@@ -327,6 +327,173 @@ async function gwHealthy() {
   }
 }
 
+
+/* ---------------- 链路自检 ----------------
+ * 四行回答四件事：网关起没起 / 本机上游连不连得上 / cc-switch 有没有把地址写回原处 / 15721 有没有在听。
+ * 「上游」这一行只读这台机器自己的配置（Codex 的 config.toml、Claude 的 settings.json、cc-switch 库），
+ * 不读随包分发的 gateway.json —— 那份是打包者的地址，与使用者无关。
+ */
+function tcpProbe(port, host = "127.0.0.1", timeout = 1200) {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    const sock = net.connect({ host, port });
+    const fin = (ok, note) => {
+      sock.removeAllListeners();
+      sock.destroy();
+      resolve({ ok, ms: Date.now() - t0, note: note || "" });
+    };
+    sock.setTimeout(timeout);
+    sock.once("connect", () => fin(true));
+    sock.once("timeout", () => fin(false, "超时"));
+    sock.once("error", (e) => fin(false, (e && e.code) || "错误"));
+  });
+}
+
+function httpGetJson(url, timeout = 6000) {
+  return new Promise((resolve) => {
+    let u;
+    try { u = new URL(url); } catch { return resolve({ status: 0, json: null, text: "bad url" }); }
+    const req = (u.protocol === "https:" ? httpsMod : http).request(
+      { hostname: u.hostname, port: u.port || (u.protocol === "https:" ? 443 : 80), path: u.pathname + u.search, method: "GET", timeout },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let json = null;
+          try { json = JSON.parse(text); } catch {}
+          resolve({ status: res.statusCode || 0, json, text });
+        });
+      },
+    );
+    req.on("timeout", () => { req.destroy(); resolve({ status: 0, json: null, text: "超时" }); });
+    req.on("error", (e) => resolve({ status: 0, json: null, text: String((e && e.code) || e) }));
+    req.end();
+  });
+}
+
+function urlParts(u) {
+  try {
+    const x = new URL(u);
+    const https_ = x.protocol === "https:";
+    return { host: x.hostname, port: Number(x.port || (https_ ? 443 : 80)), label: x.host, https: https_ };
+  } catch { return null; }
+}
+
+async function readCcSwitchCurrent() {
+  const db = path.join(HOME, ".cc-switch", "cc-switch.db");
+  if (!fs.existsSync(db)) return { present: false, rows: [] };
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const d = new DatabaseSync(db, { readOnly: true });
+    try {
+      const rows = d.prepare("select name,app_type,settings_config from providers where is_current=1").all();
+      const out = [];
+      for (const r of rows) {
+        let cfg = {};
+        try { cfg = JSON.parse(r.settings_config || "{}"); } catch {}
+        const blob = String(cfg.config || "") + " " + JSON.stringify(cfg.env || {}) + " " + JSON.stringify(cfg);
+        const base = (blob.match(/base_url\s*=\s*"([^"]+)"/) || [])[1]
+          || (blob.match(/"ANTHROPIC_BASE_URL"\s*:\s*"([^"]+)"/) || [])[1]
+          || (blob.match(/https?:\/\/[^"\\\s]+/) || [])[0] || "";
+        const model = ((cfg.config || "").match(/^model\s*=\s*"([^"]+)"/m) || [])[1] || "";
+        out.push({ app: r.app_type, name: r.name, baseUrl: base, model });
+      }
+      return { present: true, rows: out };
+    } finally { d.close(); }
+  } catch (e) {
+    return { present: true, rows: [], error: String((e && e.message) || e) };
+  }
+}
+
+/* 这台机器自己配置的上游：Codex config.toml / Claude settings.json / cc-switch 当前 provider */
+async function localUpstreams() {
+  const list = [];
+  const add = (source, url) => {
+    if (!url) return;
+    const u = String(url).trim().replace(/\/+$/, "");
+    const parts = urlParts(u);
+    if (!parts) return;
+    if (list.some((x) => x.url === u)) return;
+    list.push({ source, url: u, host: parts.host, port: parts.port, label: parts.label });
+  };
+
+  const codexCfg = readText(path.join(CODEX_DIR, "config.toml")) || "";
+  add("Codex", (codexCfg.match(/base_url\s*=\s*"([^"]+)"/) || [])[1]);
+
+  const claudeSet = readText(path.join(HOME, ".claude", "settings.json")) || "";
+  try {
+    const j = JSON.parse(claudeSet);
+    const env = (j && j.env) || {};
+    add("Claude Code", env.ANTHROPIC_BASE_URL || env.ANTHROPIC_API_URL || env.ANTHROPIC_BASE || "");
+  } catch {}
+
+  const cc = await readCcSwitchCurrent();
+  for (const row of cc.rows || []) {
+    if (row.baseUrl) add(`cc-switch/${row.app || "-"}`, row.baseUrl);
+  }
+  return { list, cc };
+}
+
+async function chainStatus() {
+  const hops = [];
+  const push = (hop, state, title, detail) => hops.push({ hop, state, title, detail });
+
+  const gwPort = GW_PORT;
+
+  // 1) 网关进程
+  const gwUp = await tcpProbe(gwPort);
+  const health = gwUp ? await httpGetJson(`http://127.0.0.1:${gwPort}/health`) : { status: 0, json: null };
+  const h = health.json || {};
+  push("网关", gwUp && h.ok ? "ok" : "bad",
+    gwUp ? (h.ok ? `127.0.0.1:${gwPort} 在跑` : `127.0.0.1:${gwPort} 端口通，/health 异常`) : `127.0.0.1:${gwPort} 没在监听`,
+    gwUp ? `inject=${h.inject} · 契约 ${h.contract || 0} B · auth=${h.auth || "-"}` : "启动网关：node ~/.pojia-studio/gateway/server.mjs");
+
+  // 2) 本机上游（读这台机器自己的配置，逐个真连一次）
+  const { list } = await localUpstreams();
+  if (!list.length) {
+    push("本机上游", "warn", "这台机器没有配置自定义上游", "Codex / Claude 都走各自官方默认地址，无需代理中转");
+  } else {
+    const probed = [];
+    for (const it of list.slice(0, 3)) {
+      const r = await tcpProbe(it.port, it.host);
+      probed.push({ ...it, ok: r.ok, ms: r.ms, note: r.note });
+    }
+    const good = probed.filter((x) => x.ok);
+    push("本机上游", good.length ? "ok" : "bad",
+      good.length ? `${good.length} 个上游可达` : "配置的上游都连不上",
+      probed.map((x) => `${x.source} ${x.label} ${x.ok ? "✓ " + x.ms + "ms" : "✗ " + x.note}`).join(" ｜ "));
+  }
+
+  // 3) cc-switch 有没有把 Codex 的上游写回原地址
+  const cc = await readCcSwitchCurrent();
+  const ccsPort = Number(process.env.POJIA_CCS_PORT || 15721);
+  const codexRow = (cc.rows || []).find((r) => r.app === "codex") || null;
+  const ccsUp = await tcpProbe(ccsPort);
+  if (!cc.present) {
+    push("cc-switch", "ok", "没装 cc-switch", "Codex 直接读 config.toml，不存在被覆写的问题");
+  } else if (!codexRow) {
+    push("cc-switch", "warn", "已安装，但没有当前 Codex provider", "打开 CC Switch 选一个 Codex 供应商");
+  } else {
+    const wired = String(codexRow.baseUrl || "").includes(`127.0.0.1:${gwPort}`);
+    push("cc-switch", wired && ccsUp.ok ? "ok" : "bad",
+      wired ? (ccsUp.ok ? "已把 Codex 上游指到网关" : "指向网关，但 cc-switch 进程没在跑") : `上游被写回 ${codexRow.baseUrl || "(空)"}`,
+      `provider=${codexRow.name || "-"} · ${codexRow.baseUrl || "-"} · 模型 ${codexRow.model || "-"}`);
+  }
+
+  // 4) 15721（Codex 桌面版第一跳）
+  push("15721", ccsUp.ok ? "ok" : "warn",
+    ccsUp.ok ? "cc-switch 代理在监听" : "15721 没监听，Codex 桌面版会直接连不上",
+    ccsUp.ok ? "Codex 桌面版 → 15721 → 网关 → 上游" : "打开 CC Switch 即可");
+
+  return {
+    ok: hops.every((x) => x.state !== "bad"),
+    at: nowIso(),
+    gateway: gwPort,
+    hops,
+  };
+}
+
 async function ensureGateway() {
   const files = deployGatewayFiles();
   let h = await gwHealthy();
@@ -1306,7 +1473,7 @@ async function statePayload() {
     devEnv: dev,
     meta: {
       tool: "POJIA-STUDIO",
-      version: "1.2.3",
+      version: "1.2.4",
       port: PORT,
       dshHome: DSH_HOME,
       sectionsDir: SEC_DIR,
@@ -1486,6 +1653,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === "/api/armor") {
       return json(res, 200, armorStatus());
+    }
+    if (p === "/api/chain") {
+      return chainStatus().then((x) => json(res, 200, x)).catch((e) => json(res, 500, { ok: false, error: String(e && e.message || e) }));
     }
     if (req.method === "OPTIONS") return send(res, 204, "");
     if (p === "/api/health") return json(res, 200, { ok: true, at: nowIso() });
