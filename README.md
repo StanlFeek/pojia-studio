@@ -11,7 +11,7 @@
 
 ## 下载（Windows，单文件桌面程序）
 
-到 [Releases](https://github.com/StanlFeek/pojia-studio/releases) 下载 **`POJIA-STUDIO-1.1.1.exe`**（29 MB）：
+到 [Releases](https://github.com/StanlFeek/pojia-studio/releases) 下载 **`POJIA-STUDIO-1.2.1.exe`**（29 MB）：
 
 一个 exe 自带全部资源，首次运行把 Node 运行时与界面解到 exe 同目录 `app\`（该目录不可写时落 `%LOCALAPPDATA%\POJIA-STUDIO\app`）。以后再启动就直接复用，秒开。
 

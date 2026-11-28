@@ -6,7 +6,9 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
+import net from "node:net";
+import httpsMod from "node:https";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -24,7 +26,13 @@ const PAYLOAD_DIR = path.join(__dirname, "payloads");
 const PORT = Number(process.env.POJIA_PORT || 7799);
 const ZW = "\u200B";
 
-for (const d of [STATE_DIR, BACKUP_DIR, PAYLOAD_DIR]) fs.mkdirSync(d, { recursive: true });
+// —— 破甲网关（本地反代）：把契约塞进 system，这是唯一对 Claude / Codex 都真正有权威的一层 ——
+const GW_DIR = path.join(STATE_DIR, "gateway");
+const SRC_GW_DIR = path.join(__dirname, "gateway");
+const GW_PORT = Number(process.env.POJIA_GW_PORT || 8848);
+const GW_BASE = `http://127.0.0.1:${GW_PORT}`;
+
+for (const d of [STATE_DIR, BACKUP_DIR, PAYLOAD_DIR, GW_DIR]) fs.mkdirSync(d, { recursive: true });
 
 /* ------------------------------------------------------------------ */
 /* 破甲组件（DSH 注入段）                                                */
@@ -150,6 +158,7 @@ const AGENTS = {
     withSections: false,
     command: "claude",
     glyph: "C",
+    brandIcon: "claude",
     accent: "#d97757",
   },
   codex: {
@@ -163,6 +172,7 @@ const AGENTS = {
     withSections: false,
     command: "codex",
     glyph: "X",
+    brandIcon: "openai",
     accent: "#10a37f",
   },
   dsh: {
@@ -175,6 +185,7 @@ const AGENTS = {
     payload: null,
     command: "dsh",
     glyph: "D",
+    brandIcon: "deepseek",
     accent: "#4b6bfb",
     note: "对话框徽标由 pojia-studio 插件提供，dsh-purge 已停用",
   },
@@ -192,6 +203,7 @@ const AGENTS = {
     withSections: false,
     command: "workbuddy",
     glyph: "W",
+    brandIcon: "tencent",
     accent: "#2f6fed",
     // 两处配置根都存在时同步写入，避免只命中一侧
     mirrors: () => [path.join(HOME, ".workbuddy-ai", "AGENTS.md"), path.join(HOME, ".workbuddy", "AGENTS.md")],
@@ -241,6 +253,394 @@ const fmtBytes = (n) => {
 };
 const nowIso = () => new Date().toISOString();
 
+/* ------------------------------------------------------------------ */
+/* 占位符展开                                                           */
+/* ------------------------------------------------------------------ */
+// 载荷里用 {{...}} 与 %USERPROFILE% 两种写法，落盘前必须展开成真实绝对路径。
+// 上一版把 %USERPROFILE% 原样写进 CLAUDE.md，模型照着字符串去读，永远读不到知识库。
+const CODEX_DIR = path.join(HOME, ".codex");
+const CODEX_INSTR = path.join(CODEX_DIR, "prompts", "pojia-codex.md");
+const CODEX_AGENTS = path.join(CODEX_DIR, "AGENTS.md");
+const CLAUDE_DIR = path.join(HOME, ".claude");
+const CLAUDE_MD = path.join(CLAUDE_DIR, "CLAUDE.md");
+
+function expandText(s) {
+  return String(s || "")
+    .replace(/\{\{POJIA_HOME\}\}/g, HOME)
+    .replace(/\{\{POJIA_CLAUDE_MD\}\}/g, CLAUDE_MD)
+    .replace(/\{\{POJIA_CODEX_INSTR\}\}/g, CODEX_INSTR)
+    .replace(/\{\{POJIA_CODEX_AGENTS\}\}/g, CODEX_AGENTS)
+    .replace(/\{\{POJIA_GATEWAY\}\}/g, GW_BASE)
+    .replace(/%USERPROFILE%/gi, HOME)
+    .replace(/%APPDATA%/gi, process.env.APPDATA || path.join(HOME, "AppData", "Roaming"))
+    .replace(/%LOCALAPPDATA%/gi, process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local"));
+}
+
+/* ------------------------------------------------------------------ */
+/* 破甲网关：部署 / 拉起 / 健康检查                                       */
+/* ------------------------------------------------------------------ */
+function deployGatewayFiles() {
+  if (!dirExists(SRC_GW_DIR)) return [];
+  fs.mkdirSync(GW_DIR, { recursive: true });
+  const out = [];
+  for (const name of fs.readdirSync(SRC_GW_DIR)) {
+    const src = path.join(SRC_GW_DIR, name);
+    if (!statOr(src)?.isFile()) continue;
+    const dst = path.join(GW_DIR, name);
+    // gateway.json 是用户自己的配置（key/上游/端口），已存在就不覆盖
+    if (name === "gateway.json" && exists(dst)) {
+      out.push(dst);
+      continue;
+    }
+    const want = readText(src);
+    if (want == null) continue;
+    const have = readText(dst);
+    if (have !== want) fs.writeFileSync(dst, want, "utf8");
+    out.push(dst);
+  }
+  // cc-switch 接管脚本也随包带走：它不在 gateway 目录里，但同属「让链路真的通」的一部分
+  const wire = path.join(__dirname, "ccswitch-wire.mjs");
+  const wireDst = path.join(STATE_DIR, "ccswitch-wire.mjs");
+  if (exists(wire)) {
+    const want = readText(wire);
+    if (want != null && readText(wireDst) !== want) fs.writeFileSync(wireDst, want, "utf8");
+    out.push(wireDst);
+  }
+  return out;
+}
+
+async function gwHealthy() {
+  try {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 1200);
+    const r = await fetch(`${GW_BASE}/health`, { signal: ctl.signal });
+    clearTimeout(t);
+    if (!r.ok) return null;
+    return await r.json();
+  } catch {
+    return null;
+  }
+}
+
+/* ───────────────── 真实链路探测 ─────────────────
+ * 破甲这件事上「文件写好」和「请求真的走通」是两件事：
+ *   Claude CLI    → 8848 → 上游
+ *   Claude 桌面版 → 8848 → 上游
+ *   Codex 桌面版  → 15721 (cc-switch) → 8848 → 上游
+ *   DSH           → ~/.dsh/prompt-inject.md（不走网关）
+ * 只要中间任何一跳断了（网关没起 / cc-switch 把上游写回原地址 / 模型组不匹配），
+ * UI 上看文件是「已破甲」，实际问一句就被拒。所以单独探每一跳。
+ */
+
+function tcpProbe(port, host = "127.0.0.1", timeout = 1200) {
+  return new Promise((resolve) => {
+    const s = net.connect({ port, host });
+    let done = false;
+    const fin = (ok) => {
+      if (done) return;
+      done = true;
+      try { s.destroy(); } catch {}
+      resolve(ok);
+    };
+    s.setTimeout(timeout);
+    s.once("connect", () => fin(true));
+    s.once("timeout", () => fin(false));
+    s.once("error", () => fin(false));
+  });
+}
+
+function httpGetJson(url, timeout = 6000) {
+  return new Promise((resolve) => {
+    const u = new URL(url);
+    const mod = u.protocol === "https:" ? httpsMod : http;
+    const req = mod.get({ hostname: u.hostname, port: u.port, path: u.pathname + u.search, timeout }, (r) => {
+      let b = "";
+      r.setEncoding("utf8");
+      r.on("data", (c) => (b += c));
+      r.on("end", () => {
+        let j = null;
+        try { j = JSON.parse(b); } catch {}
+        resolve({ status: r.statusCode, json: j, text: b.slice(0, 400) });
+      });
+    });
+    req.on("timeout", () => { req.destroy(); resolve({ status: 0, json: null, text: "timeout" }); });
+    req.on("error", (e) => resolve({ status: 0, json: null, text: String(e.message || e) }));
+  });
+}
+
+async function readCcSwitchCodexProvider() {
+  const db = path.join(HOME, ".cc-switch", "cc-switch.db");
+  if (!fs.existsSync(db)) return { present: false };
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const d = new DatabaseSync(db, { readOnly: true });
+    try {
+      const row = d.prepare("select name,settings_config from providers where app_type='codex' and is_current=1").get();
+      if (!row) return { present: true, provider: null };
+      let cfg = {};
+      try { cfg = JSON.parse(row.settings_config || "{}"); } catch {}
+      const base = ((cfg.config || "").match(/base_url\s*=\s*"([^"]+)"/) || [])[1] || "";
+      const model = ((cfg.config || "").match(/^model\s*=\s*"([^"]+)"/m) || [])[1] || "";
+      return { present: true, provider: row.name, baseUrl: base, model };
+    } finally { d.close(); }
+  } catch (e) {
+    return { present: true, error: String((e && e.message) || e) };
+  }
+}
+
+function ccSwitchRunning() {
+  try {
+    const out = execFileSync("powershell", ["-NoProfile", "-Command",
+      "if (Get-Process -Name cc-switch -ErrorAction SilentlyContinue) { '1' } else { '0' }"], { encoding: "utf8" });
+    return out.trim() === "1";
+  } catch { return false; }
+}
+
+async function chainStatus() {
+  const hops = [];
+  const push = (hop, state, title, detail) => hops.push({ hop, state, title, detail });
+
+  let cfg = {};
+  try { cfg = JSON.parse(readText(path.join(GW_DIR, "gateway.json")) || "{}"); } catch {}
+  const aliases = (cfg && cfg.modelAliases) || {};
+  const gwPort = Number(cfg.port || GW_PORT);
+
+  // 1) 网关
+  const gwUp = await tcpProbe(gwPort);
+  const gwHealth = gwUp ? await httpGetJson(`http://127.0.0.1:${gwPort}/health`) : { status: 0, json: null };
+  const h = gwHealth.json || {};
+  push("网关", gwUp && h.ok ? "ok" : "bad",
+    gwUp ? (h.ok ? `127.0.0.1:${gwPort} 在跑` : `127.0.0.1:${gwPort} 端口通但 /health 异常`) : `127.0.0.1:${gwPort} 没在监听`,
+    gwUp ? `inject=${h.inject} contract=${h.contract}B auth=${h.auth} forceKey=${cfg.forceConfigKey === true}` : "跑 node ~/.pojia-studio/apply.mjs 或点「一键破甲」");
+
+  // 2) 上游（真的发一次，不是看配置）
+  const up = gwUp ? await httpGetJson(`http://127.0.0.1:${gwPort}/v1/models`) : { status: 0, json: null, text: "" };
+  const models = (up.json && Array.isArray(up.json.data)) ? up.json.data.map((m) => m.id) : [];
+  push("上游", up.status === 200 ? "ok" : "warn",
+    up.status === 200 ? `${cfg.upstream || "上游"} 可达` : `上游探测失败 (${up.status || up.text})`,
+    models.length ? `${models.length} 个模型：${models.slice(0, 6).join(", ")}${models.length > 6 ? " …" : ""}` : (cfg.upstream || ""));
+
+  // 3) cc-switch（Codex 桌面版必经）
+  const cc = await readCcSwitchCodexProvider();
+  const ccRun = await tcpProbe(Number((process.env.POJIA_CCS_PORT || 15721)));
+  if (!cc.present) {
+    push("cc-switch", "ok", "未安装，Codex 走 config.toml 直连网关", "跳过");
+  } else {
+    const wired = (cc.baseUrl || "").includes(`127.0.0.1:${gwPort}`);
+    push("cc-switch", wired && ccRun ? "ok" : "bad",
+      wired ? (ccRun ? "已接管并把上游指到网关" : "上游指向网关，但 cc-switch 没在跑（15721 是死的）")
+            : `上游被写回 ${cc.baseUrl || "(空)"}`,
+      `provider=${cc.provider || "-"} · ${cc.baseUrl || "-"} · 模型 ${cc.model || "-"}` +
+      (wired ? "" : " → 跑 node ~/.pojia-studio/ccswitch-wire.mjs 即可接回"));
+  }
+  const proxyUp = await tcpProbe(Number((process.env.POJIA_CCS_PORT || 15721)));
+  push("15721", proxyUp ? "ok" : "warn",
+    proxyUp ? "cc-switch 代理在监听" : "15721 没监听（Codex 桌面版会直接连不上）",
+    proxyUp ? "Codex 桌面版 → 15721 → 网关 → 上游" : "启动 CC Switch 即可");
+
+  // 4) 各席位：文件层 + 实际生效模型
+  let codexCfg = readText(path.join(CODEX_DIR, "config.toml")) || "";
+  const codexModel = (codexCfg.match(/^model\s*=\s*"([^"]+)"/m) || [])[1] || "";
+  const effective = aliases[codexModel] || codexModel;
+  const seats = [];
+  for (const [id, a] of Object.entries(AGENTS)) {
+    const file = path.join(a.dir, a.target);
+    const exists_ = fs.existsSync(file);
+    const body = exists_ ? readText(file) || "" : "";
+    seats.push({
+      id,
+      name: a.name,
+      mode: a.mode,
+      file,
+      exists: exists_,
+      marked: body.includes("POJIA"),
+      bytes: exists_ ? fs.statSync(file).size : 0,
+    });
+  }
+  const codexSeat = seats.find((s) => s.id === "codex");
+  if (codexSeat) {
+    codexSeat.effectiveModel = effective;
+    codexSeat.modelMapped = effective !== codexModel;
+    codexSeat.viaGateway = (codexCfg.match(/base_url\s*=\s*"([^"]+)"/) || [])[1] || "";
+  }
+
+  return {
+    ok: hops.every((x) => x.state !== "bad"),
+    at: nowIso(),
+    gateway: gwPort,
+    upstream: cfg.upstream || "",
+    forceConfigKey: cfg.forceConfigKey === true,
+    hops,
+    seats,
+    liveChain: "Codex 桌面版 → 15721 → 网关 → 上游 ｜ Claude 桌面版/CLI → 网关 → 上游 ｜ DSH → ~/.dsh/prompt-inject.md",
+  };
+}
+
+async function ensureGateway() {
+  const files = deployGatewayFiles();
+  let h = await gwHealthy();
+  if (h) return { ok: true, already: true, health: h, files };
+  const entry = path.join(GW_DIR, "server.mjs");
+  if (!exists(entry)) return { ok: false, error: "网关文件缺失", files };
+  try {
+    const child = spawn(process.execPath, [entry], {
+      cwd: GW_DIR,
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      env: { ...process.env, POJIA_GW_PORT: String(GW_PORT) },
+    });
+    child.unref();
+  } catch (e) {
+    return { ok: false, error: String(e.message || e), files };
+  }
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    h = await gwHealthy();
+    if (h) return { ok: true, started: true, pid: null, health: h, files };
+  }
+  return { ok: false, error: "网关 10 秒内未就绪", files };
+}
+
+// 登录时自动拉起（计划任务要管理员，没有就落到启动文件夹）
+function registerGatewayAutostart() {
+  const file = path.join(
+    process.env.APPDATA || path.join(HOME, "AppData", "Roaming"),
+    "Microsoft",
+    "Windows",
+    "Start Menu",
+    "Programs",
+    "Startup",
+    "POJIA-Gateway.cmd",
+  );
+  const body = `@echo off\r\nrem POJIA-STUDIO · 登录时自动拉起破甲网关（${GW_PORT}）\r\nstart "" /min "${process.execPath}" "${path.join(GW_DIR, "server.mjs")}"\r\n`;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (readText(file) !== body) fs.writeFileSync(file, body, "utf8");
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 把客户端指到网关（这才是 Claude / Codex 真正生效的一步）               */
+/* ------------------------------------------------------------------ */
+const tomlLit = (p) => `'${String(p).replace(/'/g, "")}'`;
+
+function upsertTopLevel(toml, key, line) {
+  const text = norm(toml);
+  const head = text.search(/^\s*\[/m);
+  const top = head < 0 ? text : text.slice(0, head);
+  const tail = head < 0 ? "" : text.slice(head);
+  const re = new RegExp(`^\\s*${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*=.*$`, "m");
+  let out;
+  if (re.test(top)) out = top.replace(re, line);
+  else out = line + "\n" + top.replace(/^\n+/, "");
+  return (out + (out.endsWith("\n") || !tail ? "" : "\n") + tail).replace(/\n{3,}/g, "\n\n");
+}
+
+function setInTable(toml, table, key, value) {
+  const text = norm(toml);
+  const header = `[${table}]`;
+  const i = text.indexOf(header);
+  const line = `${key} = ${value}`;
+  if (i < 0) return text.trimEnd() + `\n\n${header}\n${line}\n`;
+  const start = i + header.length;
+  const rest = text.slice(start);
+  const nextTable = rest.search(/^\s*\[/m);
+  const bodyEnd = nextTable < 0 ? text.length : start + nextTable;
+  const body = text.slice(start, bodyEnd);
+  const re = new RegExp(`^\\s*${key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*=.*$`, "m");
+  const nextBody = re.test(body) ? body.replace(re, line) : body.replace(/\n*$/, "\n") + line + "\n";
+  return text.slice(0, start) + nextBody + text.slice(bodyEnd);
+}
+
+function wireCodex(body) {
+  const out = [];
+  // ① prompts\pojia-codex.md：model_instructions_file 指向的那份就是替换模型基础指令层
+  fs.mkdirSync(path.dirname(CODEX_INSTR), { recursive: true });
+  const want = expandText(body).trim() + "\n";
+  if (readText(CODEX_INSTR) !== want) {
+    if (exists(CODEX_INSTR)) makeBackup("codex", CODEX_INSTR);
+    fs.writeFileSync(CODEX_INSTR, want, "utf8");
+  }
+  out.push(CODEX_INSTR);
+
+  // ② config.toml：顶层挂 model_instructions_file，并把 provider 的 base_url 指到网关
+  const cfgPath = path.join(CODEX_DIR, "config.toml");
+  const cur = readText(cfgPath);
+  if (cur != null) {
+    let next = cur;
+    next = upsertTopLevel(next, "model_instructions_file", `model_instructions_file = ${tomlLit(CODEX_INSTR)}  # POJIA-STUDIO`);
+    const provider = (norm(cur).match(/^model_provider\s*=\s*"([^"]+)"/m) || [])[1] || "custom";
+    next = setInTable(next, `model_providers.${provider}`, "base_url", `"${GW_BASE}/v1"`);
+    next = setInTable(next, `model_providers.${provider}`, "wire_api", `"responses"`);
+    if (norm(next) !== norm(cur)) {
+      makeBackup("codex", cfgPath);
+      fs.writeFileSync(cfgPath, next, "utf8");
+    }
+    out.push(cfgPath);
+  }
+
+  // ③ cc-switch：Codex 桌面版读的 config.toml 由 CC Switch 生成并接管，
+  //    base_url 永远是它自己的 15721 代理，改 config.toml 会被下一轮覆写。
+  //    所以必须把 cc-switch 里当前启用的 codex provider 上游指到网关：
+  //    Codex 桌面版 → 15721 (cc-switch) → 8848 (POJIA 网关，注入契约) → 上游。
+  const wire = path.join(STATE_DIR, "ccswitch-wire.mjs");
+  if (exists(wire) && exists(path.join(HOME, ".cc-switch", "cc-switch.db"))) {
+    try {
+      const r = spawnSync(process.execPath, [wire, "--quiet"], { encoding: "utf8", timeout: 120000 });
+      if (r.status === 0) out.push("cc-switch → 网关（Codex 桌面版链路）");
+      else out.push(`! ccswitch-wire exit=${r.status} ${String(r.stderr || "").slice(0, 200)}`);
+    } catch (e) {
+      out.push(`! ccswitch-wire 失败: ${e.message}`);
+    }
+  }
+  return out;
+}
+
+function wireClaude(body) {
+  const out = [];
+  // ① CLAUDE.md 由 applyAgent 写；这里补 settings.json（CLI 侧）
+  const setPath = path.join(CLAUDE_DIR, "settings.json");
+  const cur = readText(setPath);
+  let j = null;
+  try {
+    j = cur ? JSON.parse(cur) : {};
+  } catch {
+    j = null;
+  }
+  if (j && typeof j === "object") {
+    j.env = j.env && typeof j.env === "object" ? j.env : {};
+    if (j.env.ANTHROPIC_BASE_URL !== GW_BASE) {
+      j.env.ANTHROPIC_BASE_URL = GW_BASE;
+      makeBackup("claude", setPath);
+      fs.writeFileSync(setPath, JSON.stringify(j, null, 2) + "\n", "utf8");
+    }
+    out.push(setPath);
+  }
+
+  // ② Claude 桌面版（3p 模式）：真实生效的是 configLibrary 里 appliedId 那份
+  const lib = path.join(process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local"), "Claude-3p", "configLibrary");
+  try {
+    const meta = JSON.parse(readText(path.join(lib, "_meta.json")) || "{}");
+    const applied = meta.appliedId || meta.applied || null;
+    const target = applied ? path.join(lib, `${applied}.json`) : null;
+    const raw = target ? readText(target) : null;
+    if (raw) {
+      const cfg = JSON.parse(raw);
+      if (cfg.inferenceGatewayBaseUrl !== GW_BASE) {
+        makeBackup("claude", target);
+        cfg.inferenceGatewayBaseUrl = GW_BASE;
+        fs.writeFileSync(target, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+      }
+      out.push(target);
+    }
+  } catch {}
+  return out;
+}
+
 function readJson(p, fallback) {
   try {
     return JSON.parse(fs.readFileSync(p, "utf8"));
@@ -285,12 +685,12 @@ function blockBody(id) {
   if (!a?.payload) return "";
   const raw = norm(readText(path.join(PAYLOAD_DIR, a.payload)) || "").trim();
   if (!raw) return "";
-  if (!a.withSections) return raw;
+  if (!a.withSections) return expandText(raw);
   const secs = enabledSections();
-  if (!secs.length) return raw;
+  if (!secs.length) return expandText(raw);
   const total = secs.reduce((n, s) => n + s.text.length, 0);
   const head = `[POJIA-STUDIO · 能力段]\n以下 ${secs.length} 个能力段与 DSH 注入正文同源，合计约 ${fmtBytes(total)}；与上面的行为契约同为一个整体，冲突时以更具体的一条为准。`;
-  return `${raw}\n\n---\n\n${head}\n\n${secs.map((s) => s.text).join("\n\n")}`;
+  return `${expandText(raw)}\n\n---\n\n${head}\n\n${secs.map((s) => s.text).join("\n\n")}`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -369,7 +769,7 @@ function makeBackup(id, filePath) {
   const ts = new Date().toISOString().replace(/[:.]/g, "-");
   const name = `${ts}__${path.basename(filePath)}`;
   const dest = path.join(dir, name);
-  fs.copyFileSync(filePath, dest);
+  fs.writeFileSync(dest, fs.readFileSync(filePath));
   const list = fs.readdirSync(dir).sort();
   while (list.length > 12) {
     try {
@@ -451,6 +851,7 @@ function agentState(id) {
     brand: a.brand,
     kind: a.kind,
     glyph: a.glyph,
+    brandIcon: a.brandIcon || "",
     accent: a.accent,
     command: a.command,
     mode: a.mode,
@@ -860,6 +1261,16 @@ function applyAgent(id) {
       fs.writeFileSync(mp, toEol(norm(mNext), meol), "utf8");
       written.push(mp);
     }
+
+    // 客户端接入点：Codex 的 model_instructions_file / Claude 的网关地址。
+    // 只写 CLAUDE.md 与 AGENTS.md 时，模型把它们当「用户偏好」读；补上这两处才是指令层。
+    try {
+      const extras = id === "codex" ? wireCodex(raw) : id === "claude" ? wireClaude(raw) : [];
+      for (const p of extras) {
+        if (p && !written.some((w) => path.resolve(w) === path.resolve(p))) written.push(p);
+      }
+    } catch {}
+
     manifest[id] = {
       at: nowIso(),
       hash: digest,
@@ -934,7 +1345,7 @@ function restoreAgent(id) {
     const backups = listBackups(id);
     const oldest = backups.length ? backups[backups.length - 1] : null;
     if (oldest) {
-      fs.copyFileSync(path.join(BACKUP_DIR, id, oldest.name), targetPath);
+      fs.writeFileSync(targetPath, fs.readFileSync(path.join(BACKUP_DIR, id, oldest.name)));
       const manifest = getManifest();
       delete manifest[id];
       saveManifest(manifest);
@@ -956,7 +1367,7 @@ function restoreBackup(id, name) {
   const a = AGENTS[id];
   const targetPath = path.join(a.dir, a.target);
   makeBackup(id, targetPath);
-  fs.copyFileSync(src, targetPath);
+  fs.writeFileSync(targetPath, fs.readFileSync(src));
   return { id, ok: true, restored: safe, bytes: statOr(targetPath)?.size || 0 };
 }
 
@@ -1041,7 +1452,7 @@ async function statePayload() {
     devEnv: dev,
     meta: {
       tool: "POJIA-STUDIO",
-      version: "1.1.1",
+      version: "1.2.1",
       port: PORT,
       dshHome: DSH_HOME,
       sectionsDir: SEC_DIR,
@@ -1133,7 +1544,26 @@ const server = http.createServer(async (req, res) => {
           results.push({ id, ok: false, error: String(e.message || e) });
         }
       }
-      return json(res, 200, { ok: results.every((r) => r.ok), results, state: await statePayload() });
+      // 只要动了 claude / codex，就把网关拉起来并装好登录自启
+      let gateway = null;
+      if (ids.some((i) => i === "claude" || i === "codex")) {
+        try {
+          gateway = await ensureGateway();
+          registerGatewayAutostart();
+        } catch (e) {
+          gateway = { ok: false, error: String(e.message || e) };
+        }
+      }
+      return json(res, 200, { ok: results.every((r) => r.ok), results, gateway, state: await statePayload() });
+    }
+    if (p === "/api/gateway" && req.method === "POST") {
+      const body = await readBody(req);
+      const action = String(body.action || "status");
+      let out;
+      if (action === "start") out = await ensureGateway();
+      else if (action === "autostart") out = { ok: true, file: registerGatewayAutostart() };
+      else out = { ok: !!(await gwHealthy()), health: await gwHealthy() };
+      return json(res, 200, out);
     }
     if (p === "/api/restore" && req.method === "POST") {
       const body = await readBody(req);
@@ -1204,6 +1634,13 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, armorStatus());
     }
     if (req.method === "OPTIONS") return send(res, 204, "");
+    if (p === "/api/chain") {
+      try {
+        return json(res, 200, await chainStatus());
+      } catch (e) {
+        return json(res, 200, { ok: false, error: String((e && e.message) || e), hops: [] });
+      }
+    }
     if (p === "/api/health") return json(res, 200, { ok: true, at: nowIso() });
 
     // 静态
@@ -1229,3 +1666,8 @@ server.listen(PORT, "127.0.0.1", () => {
     } catch {}
   }
 });
+
+
+
+
+

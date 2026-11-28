@@ -1,4 +1,4 @@
-﻿# POJIA STUDIO · 打包脚本（原生桌面版）
+# POJIA STUDIO · 打包脚本（原生桌面版）
 # 产出：
 #   build\POJIA-STUDIO.exe               桌面程序（Win32 + 内嵌 WebView2，单文件，内含 node 与界面资源）
 #   build\POJIA-STUDIO.exe               桌面程序
@@ -39,7 +39,7 @@ Say "暂存载荷 → $stage"
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-foreach ($i in @("server.mjs", "package.json", "README.md", "public", "payloads")) {
+foreach ($i in @("server.mjs", "ccswitch-wire.mjs", "package.json", "README.md", "public", "payloads", "gateway")) {
   $src = Join-Path $root $i
   if (-not (Test-Path $src)) { throw "缺少 $i" }
   Copy-Item $src -Destination $stage -Recurse -Force
@@ -112,7 +112,7 @@ $libs = @(
 )
 
 Say "编译桌面程序"
-& g++ -std=c++17 -O2 -s -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type `
+& g++ -std=c++17 -O2 -s -static -static-libgcc -static-libstdc++ -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type `
       -finput-charset=UTF-8 -fexec-charset=GBK $defBytes `
       -o "POJIA-STUDIO.exe" host.cpp pojia.res.o @libs
 if ($LASTEXITCODE -ne 0) { throw "g++ 编译（桌面程序）失败" }
@@ -122,7 +122,7 @@ if ($WithSetup) { Say "编译安装包"
 (Get-Content pojia.rc -Raw -Encoding utf8) + "`r`n2 RCDATA `"POJIA-STUDIO.exe`"`r`n" | Set-Content setup.rc -Encoding utf8 -NoNewline
 & windres --codepage=65001 -I . setup.rc setup.res.o
 if ($LASTEXITCODE -ne 0) { throw "windres（安装包）失败" }
-& g++ -std=c++17 -O2 -s -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type `
+& g++ -std=c++17 -O2 -s -static -static-libgcc -static-libstdc++ -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type `
       -finput-charset=UTF-8 -fexec-charset=GBK -DPOJIA_DEFAULT_SETUP=1 $defBytes `
       -o "POJIA-STUDIO-Setup-$ver-c.exe" host.cpp setup.res.o @libs
 if ($LASTEXITCODE -ne 0) { throw "g++ 编译（安装包）失败" } }
@@ -162,3 +162,6 @@ Say ("{0}  {1:N1} MB" -f (Split-Path $zipPath -Leaf), ((Get-Item $zipPath).Lengt
 
 Write-Host ""
 Say "完成"
+
+
+

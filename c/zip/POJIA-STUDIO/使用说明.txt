@@ -1,8 +1,0 @@
-POJIA STUDIO 1.0.0（免安装）
-
-1. 双击 POJIA-STUDIO.exe
-2. 首次启动会把界面与 node 运行时解到 exe 同级的 app\ 目录（约 30 秒），随后自动打开浏览器
-3. 想换目录就整个文件夹搬走；想彻底清掉，删掉 app\ 和 %LOCALAPPDATA%\POJIA-STUDIO 即可
-
-交流群 1053023889
-https://github.com/StanlFeek/pojia-studio

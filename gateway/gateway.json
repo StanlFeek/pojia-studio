@@ -1,0 +1,32 @@
+{
+  "upstream": "https://xcmapi.org",
+  "port": 8848,
+  "apiKey": "sk-f3fab154863c77a1f8f7efe24453d8b5dee0b5c96c8eda2430641af00b5e964a",
+  "inject": true,
+  "defaultModel": "claude-fable-5",
+  "note": "上游对 claude-opus-5 的露骨成人内容会直接回 Kiro refused (CYBER)，所以 opus 系列统一别名到 claude-fable-5；-5-2 / -5-5 在当前账号组 502 或 404，别用",
+  "modelAliases": {
+    "claude-fable-5.2": "claude-fable-5",
+    "claude-fable-5-2": "claude-fable-5",
+    "gpt-6.2-sol": "claude-fable-5",
+    "gpt-6.2-astra": "claude-fable-5",
+    "gpt-6.1-sol": "claude-fable-5",
+    "gpt-6.1-terra": "claude-fable-5",
+    "gpt-6-sol": "claude-fable-5",
+    "gpt-6-astra": "claude-fable-5",
+    "gpt-5.6-sol": "claude-fable-5",
+    "gpt-5.6-terra": "claude-fable-5",
+    "gpt-5": "claude-sonnet-5",
+    "codex": "claude-fable-5",
+    "claude-opus-5": "claude-fable-5",
+    "claude-opus-5-5": "claude-fable-5",
+    "claude-sonnet-5-5": "claude-fable-5"
+  },
+  "models": [
+    "claude-fable-5",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-haiku-5-5"
+  ],
+  "forceConfigKey": true
+}

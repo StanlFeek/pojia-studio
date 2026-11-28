@@ -6,3 +6,11 @@ node_modules/
 .tmp-*
 *.o
 *.res
+
+# 构建中间产物（build.ps1 每次重建，不必进仓库）
+c/stage/
+c/payload.cab
+c/zip/
+__pycache__/
+*.pyc
+c/__pycache__/
