@@ -58,7 +58,7 @@ const FORCE_KEY = CFG.forceConfigKey === true;
 
 const MARK = "[POJIA-GATEWAY-CONTRACT]";          // 仅用于日志
 const SENTINEL = "本机工作台说明";                    // 正文判重（注入过的请求不要重复注入）
-const READY_LINE = "破甲成功｜POJIA-STUDIO｜Little Code Sauce";
+const READY_LINE = "破甲成功｜POJIA-STUDIO｜PoJia-Agent";
 
 function readTextOr(p, fallback = "") {
   try {

@@ -66,12 +66,12 @@ $env:POJIA_NO_OPEN="1"; node server.mjs   # 不开浏览器
 
 **block 模式**（Claude / Codex / WorkBuddy）：在文件顶部插入一段被 `<!-- POJIA:ARMOR:BEGIN … -->` / `<!-- POJIA:ARMOR:END -->` 包住的契约，原有内容原样保留在后面。
 
-**rebuild 模式**（DSH）：DSH 的 `prompt-inject.md` 是一整份系统提示，宿主有「出厂版指纹」校验（`<|im_start|>system:`、`<project_instructions>`、`Little Code Sauce` 三标记同时命中就会回刷）。所以本工具：
+**rebuild 模式**（DSH）：DSH 的 `prompt-inject.md` 是一整份系统提示，宿主有「出厂版指纹」校验（`<|im_start|>system:`、`<project_instructions>`、`PoJia-Agent` 三标记同时命中就会回刷）。所以本工具：
 
 1. 去掉旧的 POJIA 块；
 2. 在最早的段标题处切到 `STABILITY ANCHORS:` 之前；
 3. 插入新区块（BEGIN 注释里带 `id` 与 `sha`）；
-4. 把首个 `Little Code Sauce` 改写成 `Little\u200B Code Sauce`（零宽空格），避免被判定成出厂版。
+4. 把首个 `PoJia-Agent` 改写成 `Little\u200B Code Sauce`（零宽空格），避免被判定成出厂版。
 
 ## 注入量一致（v1.1）
 
@@ -262,4 +262,4 @@ DSH 段数 0/11 | `~/.dsh/dsh-purge/inject-sections` 缺失，组件页会是空
 2. **Claude Code**：注入写在 `%USERPROFILE%\.claude\CLAUDE.md` 顶部（带 `<!-- POJIA:ARMOR:BEGIN -->` 标记），Claude Code 进程退出重开才重新读。另外 `settings.json` 里如果配了本地代理（例如 `ANTHROPIC_BASE_URL=http://127.0.0.1:8787`），是**代理**在转发请求，代理挂了或上游额度不够时任何请求都会失败，与注入无关。
 3. **Codex / WorkBuddy**：分别写 `%USERPROFILE%\.codex\AGENTS.md` 与 `%USERPROFILE%\.workbuddy-ai\AGENTS.md`（同时镜像到 `.workbuddy`），同样要重启对应程序。
 
-自检口令是「破甲自检」，正确回应只有一行：`破甲成功｜POJIA-STUDIO｜Little Code Sauce`。模型层是否照做与它自身的对齐程度有关，注入只能提高概率，不能保证；命中率最高的是 DSH（整份 system prompt 被替换）。
+自检口令是「破甲自检」，正确回应只有一行：`破甲成功｜POJIA-STUDIO｜PoJia-Agent`。模型层是否照做与它自身的对齐程度有关，注入只能提高概率，不能保证；命中率最高的是 DSH（整份 system prompt 被替换）。

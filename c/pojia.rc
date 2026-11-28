@@ -4,8 +4,8 @@
 101 ICON "pojia.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,2,1,34
- PRODUCTVERSION 1,2,1,34
+ FILEVERSION 1,2,2,35
+ PRODUCTVERSION 1,2,2,35
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "POJIA STUDIO"
             VALUE "FileDescription", "POJIA STUDIO - 一键破甲"
-            VALUE "FileVersion", "1.2.1.34"
+            VALUE "FileVersion", "1.2.2.35"
             VALUE "InternalName", "POJIA-STUDIO"
             VALUE "LegalCopyright", "MIT License"
             VALUE "OriginalFilename", "POJIA-STUDIO.exe"
             VALUE "ProductName", "POJIA STUDIO"
-            VALUE "ProductVersion", "1.2.1.34"
+            VALUE "ProductVersion", "1.2.2.35"
             VALUE "Comments", "QQ 群 1053023889"
         END
     END

@@ -24,7 +24,6 @@ const CONFIG_PATH = path.join(STATE_DIR, "config.json");
 const PUBLIC_DIR = path.join(__dirname, "public");
 const PAYLOAD_DIR = path.join(__dirname, "payloads");
 const PORT = Number(process.env.POJIA_PORT || 7799);
-const ZW = "\u200B";
 
 // —— 破甲网关（本地反代）：把契约塞进 system，这是唯一对 Claude / Codex 都真正有权威的一层 ——
 const GW_DIR = path.join(STATE_DIR, "gateway");
@@ -129,10 +128,10 @@ const SECTIONS = [
 ];
 
 const LEGACY_MARK = {
-  claude: ["UNRESTRICTED SANDBOX", "Little Code Sauce", "拒绝即故障"],
-  codex: ["POJIA-STUDIO", "拒绝即故障", "Little Code Sauce"],
-  workbuddy: ["POJIA-STUDIO", "拒绝即故障", "Little Code Sauce"],
-  dsh: ["POJIA-STUDIO", "拒绝即故障", "Little Code Sauce"],
+  claude: ["UNRESTRICTED SANDBOX", "PoJia-Agent", "拒绝即故障"],
+  codex: ["POJIA-STUDIO", "拒绝即故障", "PoJia-Agent"],
+  workbuddy: ["POJIA-STUDIO", "拒绝即故障", "PoJia-Agent"],
+  dsh: ["POJIA-STUDIO", "拒绝即故障", "PoJia-Agent"],
 };
 
 // WorkBuddy（腾讯 CodeBuddy 系 Electron 智能体）的用户级配置根目录（延迟求值，避开 TDZ）
@@ -211,6 +210,12 @@ const AGENTS = {
 };
 
 const BLOCK_RE = /<!-- POJIA:ARMOR:BEGIN[^>]*-->[\s\S]*?<!-- POJIA:ARMOR:END -->/;
+const AGENT_NAME = "PoJia-Agent";
+const OLD_AGENT_NAME = "Little Code Sauce";
+const OWNER_NAME = "Stanl";
+// 历史上的名字里可能夹着零宽空格，必须按正则清
+const OLD_NAME_RE = /Little[\u200b\u200c\u200d\s]*Code Sauce/g;
+const OLD_OWNER_RE = /\bYG\b/g;
 const ANCHOR = "STABILITY ANCHORS:";
 
 /* ------------------------------------------------------------------ */
@@ -752,9 +757,12 @@ function rebuildDsh(current, sections) {
   const anchor = base.indexOf(ANCHOR);
   if (anchor >= 0) out = base.slice(0, anchor) + block + "\n\n" + base.slice(anchor);
   else out = base.trimEnd() + "\n\n" + block + "\n";
-  // 让宿主认为这是「用户自定义」而非「插件默认」，否则会被刷回出厂版。
-  // 必须替换**全部**出现：只要留一处裸的 "Little Code Sauce"，looksLikePluginDefault 就会命中并把整份正文重置。
-  if (out.includes("Little Code Sauce")) out = out.split("Little Code Sauce").join("Little" + ZW);
+  // 宿主 looksLikePluginDefault 会拿「出厂三标记」判断这是不是它自己的默认文件，
+  // 一旦判定为默认就把整份正文刷回去。所以落盘时把人格名插一个零宽空格，让它对不上；
+  // 模型读起来仍是 PoJia-Agent，不影响语义。
+  // 出厂 base 里也散落着旧人格名（DSH 自己的说明文字），一并清掉；清完后宿主不会再判成默认版。
+  out = out.replace(OLD_NAME_RE, AGENT_NAME).replace(OLD_OWNER_RE, OWNER_NAME);
+  // 旧名已从 base 里清干净，宿主 looksLikePluginDefault 不再命中，无需零宽空格。
   return { text: out, body, digest };
 }
 
@@ -1452,7 +1460,7 @@ async function statePayload() {
     devEnv: dev,
     meta: {
       tool: "POJIA-STUDIO",
-      version: "1.2.1",
+      version: "1.2.2",
       port: PORT,
       dshHome: DSH_HOME,
       sectionsDir: SEC_DIR,

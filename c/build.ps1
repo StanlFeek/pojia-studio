@@ -1,4 +1,4 @@
-# POJIA STUDIO · 打包脚本（原生桌面版）
+﻿# POJIA STUDIO · 打包脚本（原生桌面版）
 # 产出：
 #   build\POJIA-STUDIO.exe               桌面程序（Win32 + 内嵌 WebView2，单文件，内含 node 与界面资源）
 #   build\POJIA-STUDIO.exe               桌面程序

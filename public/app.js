@@ -417,7 +417,7 @@ function renderUser(d) {
   const m = d.meta || {};
   const name = m.user || "本地用户";
   const host = m.host || "localhost";
-  $("#uc-avatar").textContent = (name || "YG").slice(0, 2).toUpperCase();
+  $("#uc-avatar").textContent = (name || "Stanl").slice(0, 2).toUpperCase();
   $("#uc-name").textContent = name;
   const hostEl = $("#uc-host");
   hostEl.textContent = host;
