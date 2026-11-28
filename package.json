@@ -1,6 +1,6 @@
 {
   "name": "pojia-studio",
-  "version": "1.3.5",
+  "version": "1.3.6",
   "private": true,
   "type": "module",
   "description": "POJIA STUDIO · 一键破甲：为 Claude Code / Codex / DeepSeek Harness 写入指令层契约",

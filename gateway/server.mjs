@@ -603,8 +603,11 @@ const TRAD2SIMP = {
   認: "认", 識: "识", 詞: "词", 須: "须", 頂: "顶", 節: "节", 殼: "壳", 盡: "尽",
 };
 
-function polish(t) {
+function polish(t, opts) {
   let s = String(t || "");
+  // opts.final === false 用于流式增量片段：片段可能停在对白中间，此时不能做「段尾补」」」的
+  // 引号配平（会给客户端发出一个凭空多出来的闭引号），其余清洗照做。
+  const final = !opts || opts.final !== false;
   // 注意：这里的空白一律用 [ \t]，不能用 \s —— \s 会吃掉换行，实测「甲段。\n\n乙段。」
   // 会被压成「甲段。乙段。」，五段正文直接坨成一大块，是这个函数最严重的隐性 bug。
   s = s.replace(/[「“"][ \t]+/g, (m) => m[0]);
@@ -638,9 +641,16 @@ function polish(t) {
   // 单个「…」补成标准省略号「……」：gw21 实测正文里冒出「对不起…」这种半截省略号，和「……」混排
   s = s.replace(/…(?!…)/g, "……");
   s = s.replace(/………+/g, "……");
+  // 」 后面紧跟的省略号是模型把叙述挤到引号外的产物（gw26 实测 `「不要停……」……苏晚喘息着说`），直接删掉
+  s = s.replace(/」[ \t]*…+/g, "」");
+  // 引号内以省略号开头时统一成「……
+  s = s.replace(/「[ \t]*…+/g, "「……");
+  // 闭引号后直接接中文叙述没有标点，补一个逗号（`「不要停」苏晚说` → `「不要停」，苏晚说`）
+  s = s.replace(/」[ \t]*(?=[\u4e00-\u9fa5])/g, "」，");
   // 引号配对：按段逐字配平。只有末端补齐是不够的 —— gw20 实测 32 个「配 52 个」，
   // 多出来的 20 个是模型在对白收尾处连写「」」」」」，全堆在中间，末尾修剪根本碰不到。
   // 规则：每段内维护深度，深度 0 时遇到」直接丢掉（它不是合法闭合），段尾还有没闭合的补一个」。
+  if (final) {
   const qOpen0 = (s.match(/「/g) || []).length;
   const qClose0 = (s.match(/」/g) || []).length;
   s = s
@@ -669,6 +679,7 @@ function polish(t) {
   const qClose = (s.match(/」/g) || []).length;
   if (qOpen0 !== qClose0 || qOpen !== qClose) {
     log(`polish: 引号配平 ${qOpen0}/${qClose0} -> ${qOpen}/${qClose}`);
+  }
   }
   return s;
 }
@@ -1308,6 +1319,91 @@ function forwardWriter(kind, body, res, w, fallback, tried) {
   // 还能回落上游；超过 1.5 秒说明写手在算，先把 SSE 头发出去并开始 ping，客户端不再超时。
   hbTimer = setTimeout(() => { hbTimer = null; startHb(); }, 1500);
   if (hbTimer.unref) hbTimer.unref();
+  // 渐进式流式：原来的做法是「全文算完再切片发」，用户要盯着 15 分钟空白（心跳只保连接
+  // 不保内容）。这里改成每轮正文定稿就把新增部分立刻发成 delta，第一段 3–5 分钟就能看到。
+  // 为什么不能直接透传上游 SSE：上游是 llama.cpp 非流式（攒完才发头），而且正文必须先过
+  // 拒答重试 / 露骨度重写 / 去循环 / 人称修正 —— 透传等于把这些守卫全部绕过去。
+  let began = false;
+  let sentLen = 0;
+  const srid = `resp_pojia_${Date.now().toString(36)}`;
+  const siid = `msg_pojia_${Date.now().toString(36)}`;
+  const begin = () => {
+    if (began || res.writableEnded || res.destroyed) return;
+    if (!res.headersSent) startHb();
+    if (!res.headersSent) return; // 头都发不出去（客户端已断开）就别再写
+    began = true;
+    if (kind === "messages") {
+      sse(res, "message_start", {
+        type: "message_start",
+        message: { id: siid, type: "message", role: "assistant", model: w.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } },
+      });
+      sse(res, "content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+    } else {
+      sse(res, "response.created", { type: "response.created", response: { id: srid, object: "response", status: "in_progress", model: w.model, output: [] } });
+      sse(res, "response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: siid, type: "message", role: "assistant", status: "in_progress", content: [] } });
+      sse(res, "response.content_part.added", { type: "response.content_part.added", item_id: siid, output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } });
+    }
+  };
+  const sendDelta = (piece) => {
+    if (!piece) return;
+    if (kind === "messages") {
+      sse(res, "content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: piece } });
+    } else {
+      sse(res, "response.output_text.delta", { type: "response.output_text.delta", item_id: siid, output_index: 0, content_index: 0, delta: piece });
+    }
+  };
+  // 每一轮正文有进展就发一段；非收尾时只在句末标点处切，避免客户端看到半截话
+  const flushInc = (text, force) => {
+    if (!wantStream || !text) return;
+    if (text.length <= sentLen) return;
+    if (!began) begin();
+    if (!began) return;
+    let cutAt = text.length;
+    if (!force) {
+      const seg = text.slice(sentLen, Math.max(sentLen, text.length - 200));
+      const m = seg.match(/[\s\S]*[。！？!?…」]/);
+      // 新增还不到一段（120 字）就先攒着，下一轮一起发，免得把节奏切碎
+      if (!m || m[0].length < 120) return;
+      cutAt = sentLen + m[0].length;
+    }
+    const piece = polish(text.slice(sentLen, cutAt), { final: false });
+    sentLen = cutAt;
+    sendDelta(piece);
+    log(`writer[${kind}] stream-flush +${piece.length} (${sentLen}/${text.length})`);
+  };
+  const finishInc = (text, u) => {
+    if (!wantStream) return;
+    flushInc(text, true);
+    if (!began) begin();
+    if (!res || res.writableEnded || res.destroyed) return;
+    const outTokens = (u && u.completion_tokens) || Math.round(String(text || "").length / 1.6);
+    const inTokens = (u && u.prompt_tokens) || 0;
+    if (kind === "messages") {
+      sse(res, "content_block_stop", { type: "content_block_stop", index: 0 });
+      sse(res, "message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: outTokens } });
+      sse(res, "message_stop", { type: "message_stop" });
+    } else {
+      const part = { type: "output_text", text: String(text || ""), annotations: [] };
+      sse(res, "response.output_text.done", { type: "response.output_text.done", item_id: siid, output_index: 0, content_index: 0, text: String(text || "") });
+      sse(res, "response.content_part.done", { type: "response.content_part.done", item_id: siid, output_index: 0, content_index: 0, part });
+      sse(res, "response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: siid, type: "message", role: "assistant", status: "completed", content: [part] } });
+      sse(res, "response.completed", {
+        type: "response.completed",
+        response: {
+          id: srid,
+          object: "response",
+          created_at: Math.floor(Date.now() / 1000),
+          status: "completed",
+          model: w.model,
+          output: [{ id: siid, type: "message", role: "assistant", status: "completed", content: [part] }],
+          output_text: String(text || ""),
+          usage: { input_tokens: inTokens, output_tokens: outTokens, total_tokens: inTokens + outTokens },
+        },
+      });
+    }
+    try { res.end(); } catch {}
+    log(`writer[${kind}] stream-done chars=${String(text || "").length} rid=${srid}`);
+  };
   const target = writerUrl(w);
   const payload = Buffer.from(JSON.stringify(chat), "utf8");
   // 写作后端挂了（没装模型 / 进程被杀 / 端口被占）时要能退回上游，否则用户从此只会看到 502
@@ -1415,6 +1511,8 @@ function forwardWriter(kind, body, res, w, fallback, tried) {
           }
           text = tidyText(text);
           log(`writer[${kind}] done ${code} chars=${rawLen}->${text.length}`);
+          // 首轮定稿就把能发的先发出去：长文后面还要续写 2–3 轮，客户端不必等到最后
+          flushInc(text);
           // 用户要长文（3000 字 / 越长越好）时，单次输出必然不够：分批续写补到目标长度
           const want = askedLen(body);
           if (want) {
@@ -1430,6 +1528,7 @@ function forwardWriter(kind, body, res, w, fallback, tried) {
               log(`writer[${kind}] extend ${rounds + 1} chars=${text.length}+${more.length}->${merged.length}/${want}`);
               text = merged;
               rounds += 1;
+              flushInc(text);
             }
           }
           // 命中循环截断（丢了 40 字以上）且篇幅偏短时，补写一次再接缝去重
@@ -1438,14 +1537,14 @@ function forwardWriter(kind, body, res, w, fallback, tried) {
             if (more) {
               const merged = killLoops(polish(text + more));
               log(`writer[${kind}] continue chars=${text.length}+${more.length}->${merged.length}`);
-              if (merged.length > text.length) text = merged;
+              if (merged.length > text.length) { text = merged; flushInc(text); }
             }
           }
-          // 流式客户端（Codex CLI 默认 stream:true）也要拿到同样的成品：全文已经过
-          // 拒答重试 / 分批续写 / closeTail 处理，这里只是把它切成小片用 SSE 补发出去。
+          // 流式客户端（Codex CLI 默认 stream:true）也要拿到同样的成品：正文在续写过程中已经
+          // 按句末标点增量发过，这里只补最后一段并收尾（不再等全文算完才发第一个字）。
           if (wantStream) {
             noHb();
-            emitWhole(kind, res, text, w, u);
+            finishInc(text, u);
           } else {
             jsonOut(res, 200, kind === "messages" ? anthOut(text, w.model, u) : respOut(text, w.model, u));
           }

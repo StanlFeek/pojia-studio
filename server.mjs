@@ -572,10 +572,17 @@ async function chainStatus() {
   } else if (!codexRow) {
     push("cc-switch", "warn", "已安装，但没有当前 Codex provider", "打开 CC Switch 选一个 Codex 供应商");
   } else {
-    const wired = String(codexRow.baseUrl || "").includes(`127.0.0.1:${gwPort}`);
-    push("cc-switch", wired && ccsUp.ok ? "ok" : "bad",
-      wired ? (ccsUp.ok ? "已把 Codex 上游指到网关" : "指向网关，但 cc-switch 进程没在跑") : `上游被写回 ${codexRow.baseUrl || "(空)"}`,
-      `provider=${codexRow.name || "-"} · ${codexRow.baseUrl || "-"} · 模型 ${codexRow.model || "-"}`);
+    // 两条线任一指向网关都算接线：config.toml（没 cc-switch 时生效）或 cc-switch 库（有 cc-switch 时生效）
+    const cfgToml = readText(path.join(CODEX_DIR, "config.toml")) || "";
+    const cfgBase = (cfgToml.match(/base_url\s*=\s*"([^"]+)"/) || [])[1] || "";
+    const ccsWired = String(codexRow.baseUrl || "").includes(`127.0.0.1:${gwPort}`);
+    const cfgWired = cfgBase.includes(`127.0.0.1:${gwPort}`);
+    const wired = ccsWired || cfgWired;
+    push("cc-switch", wired ? (ccsUp.ok || !cc.present ? "ok" : "warn") : "bad",
+      wired
+        ? (cc.present && !ccsUp.ok ? "已接线，但 cc-switch 进程没在跑" : "已把 Codex 上游指到网关")
+        : `上游被写回 ${codexRow.baseUrl || cfgBase || "(空)"}`,
+      `provider=${codexRow.name || "-"} · ${codexRow.baseUrl || "-"} · config.toml ${cfgBase || "-"} · 被覆写后重新破甲即可`);
   }
 
   // 4) 15721（Codex 桌面版第一跳）
@@ -697,8 +704,32 @@ async function writerHealthOnce() {
     const id = (j.data && j.data[0] && (j.data[0].id || j.data[0].name)) || "";
     return { ok: true, at: nowIso(), model: String(id), base: WRITER_BASE };
   } catch {
+    // 生成中的 llama-server 会占住 HTTP 线程，/v1/models 可能 1.5 秒都不回。
+    // 这时判「写手没起」是假阴性：前端会红着脸说离线，用户以为破甲又失效了。
+    // 退回 TCP 探活——端口能连上就说明进程在，只是忙。
+    const up = await portOpen(WRITER_PORT, 800);
+    if (up) return { ok: true, at: nowIso(), model: "", base: WRITER_BASE, busy: true };
     return null;
   }
+}
+
+function portOpen(port, ms) {
+  return new Promise((resolve) => {
+    let done = false;
+    const sock = net.connect({ host: "127.0.0.1", port });
+    const fin = (v) => {
+      if (done) return;
+      done = true;
+      try {
+        sock.destroy();
+      } catch {}
+      resolve(v);
+    };
+    sock.setTimeout(ms);
+    sock.once("connect", () => fin(true));
+    sock.once("timeout", () => fin(false));
+    sock.once("error", () => fin(false));
+  });
 }
 
 function writerSummary() {
@@ -1160,6 +1191,129 @@ function setInTable(toml, table, key, value) {
   return text.slice(0, start) + nextBody + text.slice(bodyEnd);
 }
 
+/* Codex 的 base_url 接线状态：记录原值，便于「还原」时精确回退 */
+const CODEX_BASE_STATE = path.join(STATE_DIR, "codex-base-url.json");
+
+function readCodexBaseState() {
+  try {
+    return JSON.parse(readText(CODEX_BASE_STATE) || "{}") || {};
+  } catch {
+    return {};
+  }
+}
+
+function writeCodexBaseState(next) {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.writeFileSync(CODEX_BASE_STATE, JSON.stringify(next, null, 2) + "\n", "utf8");
+  } catch {}
+}
+
+function codexCfgPath() {
+  return path.join(CODEX_DIR, "config.toml");
+}
+
+/** 把 Codex 的 [model_providers.custom] base_url 指到本机网关（写作通道唯一生效路径） */
+function pointCodexAtGateway(cfgPath, cur) {
+  const want = `${GW_BASE}/v1`;
+  const m = cur.match(/^\s*base_url\s*=\s*["']([^"']+)["']/m);
+  const had = m ? m[1] : null;
+  if (!had || had === want) return { cur, changed: false, had };
+  const next = setInTable(cur, "model_providers.custom", "base_url", `"${want}"`);
+  if (norm(next) === norm(cur)) return { cur, changed: false, had };
+  makeBackup("codex", cfgPath);
+  fs.writeFileSync(cfgPath, next, "utf8");
+  const st = readCodexBaseState();
+  if (!st.was) writeCodexBaseState({ ...st, was: had, now: want, at: new Date().toISOString() });
+  else writeCodexBaseState({ ...st, now: want, at: new Date().toISOString() });
+  return { cur: next, changed: true, had };
+}
+
+/** 还原：把 base_url 改回接线前的那一项 */
+function revertCodexBase() {
+  const cfgPath = codexCfgPath();
+  const cur = readText(cfgPath);
+  const st = readCodexBaseState();
+  if (cur == null || !st.was) return { ok: true, skipped: true };
+  const m = cur.match(/^\s*base_url\s*=\s*["']([^"']+)["']/m);
+  if (!m || m[1] === st.was) return { ok: true, skipped: true };
+  const next = setInTable(cur, "model_providers.custom", "base_url", `"${st.was}"`);
+  makeBackup("codex", cfgPath);
+  fs.writeFileSync(cfgPath, next, "utf8");
+  writeCodexBaseState({ ...st, now: st.was, restoredAt: new Date().toISOString() });
+  return { ok: true, was: st.was };
+}
+
+/**
+ * cc-switch 场景的二段接线：Codex 桌面版第一跳是 cc-switch(15721)，它按库里当前 provider
+ * 的 `base_url` 转发。只改 config.toml 会被 cc-switch 下次切换 provider 覆写，
+ * 所以直接把当前 codex provider 的 base_url 写成本机网关（只命中 is_current=1 那一行）。
+ */
+async function syncCodexProviderBase() {
+  const dbPath = path.join(HOME, ".cc-switch", "cc-switch.db");
+  if (!fs.existsSync(dbPath)) return { ok: true, skipped: "没有 cc-switch" };
+  const { DatabaseSync } = await import("node:sqlite");
+  let d = null;
+  try {
+    // 备份（含 -wal）：出问题能整库换回
+    const stamp = new Date().toISOString().replace(/[:.]/g, "").slice(0, 15);
+    const dir = path.join(BACKUP_DIR, "codex");
+    fs.mkdirSync(dir, { recursive: true });
+    for (const suf of ["", "-wal", "-shm"]) {
+      const src = dbPath + suf;
+      if (fs.existsSync(src)) fs.copyFileSync(src, path.join(dir, `cc-switch-${stamp}${suf}.db`));
+    }
+    d = new DatabaseSync(dbPath);
+    const rows = d.prepare("select id,name,settings_config from providers where app_type='codex' and is_current=1").all();
+    const want = GW_BASE;
+    const done = [];
+    for (const r of rows) {
+      let cfg = null;
+      try { cfg = JSON.parse(r.settings_config || "{}"); } catch { continue; }
+      const text = String((cfg && cfg.config) || "");
+      const m = text.match(/base_url\s*=\s*"([^"]+)"/);
+      if (!m || m[1] === want) continue;
+      const nextText = text.replace(/base_url\s*=\s*"[^"]+"/, `base_url = "${want}"`);
+      cfg.config = nextText;
+      d.prepare("update providers set settings_config=? where id=?").run(JSON.stringify(cfg), r.id);
+      const st = readCodexBaseState();
+      writeCodexBaseState({ ...st, ccsWas: m[1], ccsId: r.id, ccsAt: new Date().toISOString(), ccsName: r.name });
+      done.push({ id: r.id, name: r.name, was: m[1], now: want });
+    }
+    return { ok: true, changed: done.length, done };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  } finally {
+    try { if (d) d.close(); } catch {}
+  }
+}
+
+/** 还原 cc-switch provider 的 base_url */
+async function revertCodexProviderBase() {
+  const dbPath = path.join(HOME, ".cc-switch", "cc-switch.db");
+  const st = readCodexBaseState();
+  if (!fs.existsSync(dbPath) || !st.ccsWas || !st.ccsId) return { ok: true, skipped: true };
+  const { DatabaseSync } = await import("node:sqlite");
+  let d = null;
+  try {
+    d = new DatabaseSync(dbPath);
+    const row = d.prepare("select settings_config from providers where id=?").get(st.ccsId);
+    if (!row) return { ok: true, skipped: "provider 已删除" };
+    let cfg = JSON.parse(row.settings_config || "{}");
+    const text = String((cfg && cfg.config) || "");
+    if (!new RegExp(`base_url\\s*=\\s*"${st.ccsWas.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`).test(text)) {
+      cfg.config = text.replace(/base_url\s*=\s*"[^"]+"/, `base_url = "${st.ccsWas}"`);
+      d.prepare("update providers set settings_config=? where id=?").run(JSON.stringify(cfg), st.ccsId);
+    }
+    writeCodexBaseState({ ...st, ccsNow: st.ccsWas });
+    return { ok: true, was: st.ccsWas };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  } finally {
+    try { if (d) d.close(); } catch {}
+  }
+}
+
 function wireCodex(body) {
   const out = [];
   // ① prompts\pojia-codex.md：model_instructions_file 指向的那份就是替换模型基础指令层
@@ -1171,24 +1325,27 @@ function wireCodex(body) {
   }
   out.push(CODEX_INSTR);
 
-  // ② config.toml：只挂 model_instructions_file。
-  //    base_url / wire_api 一律不动 —— 改了会把 Codex 的请求转进本机网关，
-  //    网关没起、key 不匹配、上游换域名时都会直接请求失败（v1.2.6 起彻底不碰）。
+  // ③ 把 Codex 的 base_url 指到本机网关 —— 这是「写作通道」对 Codex 唯一能生效的一跳。
+  //    1.3.6 起默认接线（body.takeoverCodex === false 可关闭）：
+  //      · cc-switch 场景：cc-switch 把 config.toml 写成 127.0.0.1:15721，再由它按 provider
+  //        的 base_url 转发；providers 表里写的是上游域名 → 请求绕过网关，成人内容仍被上游拒。
+  //        直接改 config.toml 的 base_url 到 8848 即可跨过 cc-switch（它下次切换 provider 才覆写，
+  //        自检里会提示「被 cc-switch 覆写，重新破甲即可」）。
+  //      · 网关没起时 Codex 会连不上 → 主程序随进程拉起网关（ensureGateway），原值记在
+  //        state\codex-base-url.json，「还原」时精确回退。
   const cfgPath = path.join(CODEX_DIR, "config.toml");
   const cur = readText(cfgPath);
   if (cur != null) {
     let next = cur;
     next = upsertTopLevel(next, "model_instructions_file", `model_instructions_file = ${tomlLit(CODEX_INSTR)}  # POJIA-STUDIO`);
+    const wired = body.takeoverCodex === false ? { cur: next, changed: false } : pointCodexAtGateway(cfgPath, next);
+    next = wired.cur;
     if (norm(next) !== norm(cur)) {
-      makeBackup("codex", cfgPath);
+      if (!wired.changed) makeBackup("codex", cfgPath);
       fs.writeFileSync(cfgPath, next, "utf8");
     }
     out.push(cfgPath);
   }
-
-  // ③ cc-switch：不接线。以前这里会把 provider 的 base_url 改成 127.0.0.1:8848，
-  //    CC Switch 界面里就变成「请求地址 = 本机网关」，网关一停 Codex 全部失败。
-  //    现在只读不写，链路自检里那一行也已经改成只报告现状。
   return out;
 }
 
@@ -1993,6 +2150,13 @@ function restoreAgent(id) {
       fs.writeFileSync(targetPath, stripInjected(before).trimEnd() + "\n", "utf8");
     }
   }
+  if (id === "codex") {
+    try {
+      result.baseUrl = revertCodexBase();
+    } catch (e) {
+      result.baseUrl = { ok: false, error: String((e && e.message) || e) };
+    }
+  }
   if (id === "dsh") writeArmFlag({ dsh: null });
   delete manifest[id];
   saveManifest(manifest);
@@ -2241,6 +2405,15 @@ const server = http.createServer(async (req, res) => {
           results.push({ id, ok: false, error: String(e.message || e) });
         }
       }
+      // Codex 经 cc-switch 时真正决定上游的是库里 provider 的 base_url（config.toml 那行会被覆写）
+      let ccs = null;
+      if (ids.includes("codex")) {
+        try {
+          ccs = await syncCodexProviderBase();
+        } catch (e) {
+          ccs = { ok: false, error: String((e && e.message) || e) };
+        }
+      }
       // 只要动了 claude / codex，就把网关拉起来并装好登录自启
       let gateway = null;
       if (ids.some((i) => i === "claude" || i === "codex")) {
@@ -2251,7 +2424,7 @@ const server = http.createServer(async (req, res) => {
           gateway = { ok: false, error: String(e.message || e) };
         }
       }
-      return json(res, 200, { ok: results.every((r) => r.ok), results, gateway, state: await statePayload() });
+      return json(res, 200, { ok: results.every((r) => r.ok), results, ccs, gateway, state: await statePayload() });
     }
     if (p === "/api/gateway" && req.method === "POST") {
       const body = await readBody(req);
@@ -2273,7 +2446,16 @@ const server = http.createServer(async (req, res) => {
           results.push({ id, ok: false, error: String(e.message || e) });
         }
       }
-      return json(res, 200, { ok: results.every((r) => r.ok), results, state: await statePayload() });
+      // cc-switch 那段接线也要撤回，否则 Codex 还会从网关走
+      let ccs = null;
+      if (ids.includes("codex")) {
+        try {
+          ccs = await revertCodexProviderBase();
+        } catch (e) {
+          ccs = { ok: false, error: String((e && e.message) || e) };
+        }
+      }
+      return json(res, 200, { ok: results.every((r) => r.ok), results, ccs, state: await statePayload() });
     }
     if (p === "/api/restore-backup" && req.method === "POST") {
       const body = await readBody(req);
