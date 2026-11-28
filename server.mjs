@@ -24,6 +24,15 @@ const CONFIG_PATH = path.join(STATE_DIR, "config.json");
 const PUBLIC_DIR = path.join(__dirname, "public");
 const PAYLOAD_DIR = path.join(__dirname, "payloads");
 const PORT = Number(process.env.POJIA_PORT || 7799);
+// 版本号只有一处真源（package.json）：rc 里的 FileVersion 由构建脚本另外写，
+// 界面上的 meta.version 必须跟着 package.json 走，否则每发一版都要手改代码。
+const APP_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8")).version || "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+})();
 
 // —— 破甲网关（本地反代）：把契约塞进 system，这是唯一对 Claude / Codex 都真正有权威的一层 ——
 const GW_DIR = path.join(STATE_DIR, "gateway");
@@ -394,6 +403,10 @@ function deployGatewayFiles() {
     if (want != null && readText(wireDst) !== want) fs.writeFileSync(wireDst, want, "utf8");
     out.push(wireDst);
   }
+  // 本地写作后端在的话，把 writing.json 指向它（成人向请求走本地写手，不走上游）
+  try {
+    syncWritingConfig();
+  } catch {}
   return out;
 }
 
@@ -621,6 +634,148 @@ async function ensureGateway() {
     if (h) return { ok: true, started: true, pid: null, health: h, files };
   }
   return { ok: false, error: "网关 10 秒内未就绪", files };
+}
+
+/* ------------------------------------------------------------------ */
+/* 本地写作后端（llama.cpp + abliterated GGUF）                          */
+/* 破甲最后一环：Claude/Codex 上游模型的对齐翻不动，成人向请求交给本地写手 */
+/* 目录约定：<home>\bin\llama-server.exe + <home>\models\*.gguf           */
+/* home 依次尝试 %LOCALAPPDATA%\pojia-studio\writer 与 D:\pojia-writer     */
+/* ------------------------------------------------------------------ */
+const WRITER_PORT = Number(process.env.POJIA_WRITER_PORT || 11434);
+const WRITER_BASE = `http://127.0.0.1:${WRITER_PORT}`;
+const WRITER_HOMES = [path.join(STATE_DIR, "writer"), "D:\\pojia-writer"];
+
+function writerFiles() {
+  const models = [];
+  const exes = [];
+  for (const home of WRITER_HOMES) {
+    try {
+      for (const f of fs.readdirSync(path.join(home, "models"))) {
+        if (/\.gguf$/i.test(f) && !/mmproj/i.test(f)) models.push(path.join(home, "models", f));
+      }
+    } catch {}
+    const e = path.join(home, "bin", "llama-server.exe");
+    if (exists(e)) exes.push(e);
+  }
+  const score = (p) => {
+    const s = p.toLowerCase();
+    let n = 0;
+    if (/abliterat|uncensor|dolphin/.test(s)) n += 10;
+    if (/q4_k_m/.test(s)) n += 6;
+    else if (/q5_k_m/.test(s)) n += 5;
+    else if (/q3_k_m/.test(s)) n += 3;
+    const m = s.match(/(\d+(?:\.\d+)?)b/);
+    if (m) n += Math.min(24, parseFloat(m[1]));
+    return n;
+  };
+  models.sort((a, b) => score(b) - score(a));
+  return { model: models[0] || "", models, exe: exes[0] || "", exes };
+}
+
+async function writerHealth() {
+  try {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 1500);
+    const r = await fetch(`${WRITER_BASE}/v1/models`, { signal: ctl.signal });
+    clearTimeout(t);
+    if (!r.ok) return null;
+    const j = await r.json();
+    const id = (j.data && j.data[0] && (j.data[0].id || j.data[0].name)) || "";
+    return { ok: true, at: nowIso(), model: String(id), base: WRITER_BASE };
+  } catch {
+    return null;
+  }
+}
+
+function writerSummary() {
+  const f = writerFiles();
+  return { port: WRITER_PORT, base: WRITER_BASE, exe: f.exe, model: f.model, models: f.models, homes: WRITER_HOMES };
+}
+
+// 让 writing.json 指向本机写手；用户自己配过别的上游就别动
+function syncWritingConfig() {
+  const dst = path.join(GW_DIR, "writing.json");
+  const f = writerFiles();
+  if (!f.model) return null;
+  let cfg = null;
+  try {
+    cfg = JSON.parse(readText(dst) || "null");
+  } catch {}
+  if (!cfg || typeof cfg !== "object") {
+    const want = readText(path.join(SRC_GW_DIR, "writing.json"));
+    if (want) {
+      try {
+        fs.writeFileSync(dst, want, "utf8");
+        console.log("[pojia] writing.json 缺失，已按默认写入");
+      } catch {}
+    }
+    return null;
+  }
+  const up = `${WRITER_BASE}/v1`;
+  const mine = !cfg.upstream || /127\.0\.0\.1:11434|localhost:11434/.test(String(cfg.upstream));
+  if (mine && (cfg.upstream !== up || cfg.enabled !== true)) {
+    cfg.upstream = up;
+    cfg.enabled = true;
+    try {
+      fs.writeFileSync(dst, JSON.stringify(cfg, null, 2), "utf8");
+      console.log("[pojia] writing.json -> " + up);
+    } catch {}
+  }
+  return cfg;
+}
+
+async function ensureWriter() {
+  let h = await writerHealth();
+  if (h) return { ok: true, already: true, health: h, ...writerSummary() };
+  const f = writerFiles();
+  if (!f.exe) {
+    return { ok: false, error: "没找到 llama-server.exe —— 本地写作后端还没装", need: "backend", ...writerSummary() };
+  }
+  if (!f.model) {
+    return { ok: false, error: "没找到 GGUF 模型 —— 先把 abliterated 模型放进 writer\\models", need: "model", ...writerSummary() };
+  }
+  const logDir = path.join(STATE_DIR, "writer");
+  let logPath = path.join(logDir, "llama.log");
+  try {
+    fs.mkdirSync(logDir, { recursive: true });
+  } catch {
+    // ESM 里没有 require()，早先这里写 require("node:os") 会在「日志目录不可写」这一分支直接抛
+    // ReferenceError —— 也就是最需要报错的时候反而炸掉。统一用已导入的 os。
+    logPath = path.join(os.tmpdir(), "pojia-llama.log");
+  }
+  let out = "ignore";
+  try {
+    out = fs.openSync(logPath, "a");
+  } catch {
+    out = "ignore";
+  }
+  try {
+    const child = spawn(
+      f.exe,
+      // 线程数：实测 12 线程空载最快（5.86 tok/s），但用户机器上总有壁纸/浏览器/杀毒在抢核，
+      // 满载时 12 线程会互相挤压掉到 3.3 tok/s；固定 8 线程在同样负载下稳定 4.9 tok/s。
+      ["-m", f.model, "--host", "127.0.0.1", "--port", String(WRITER_PORT), "-c", "4096",
+        "-t", String(Math.max(4, Math.min(8, Math.floor(os.cpus().length / 2)))),
+        "-fa", "on", "--jinja", "-ngl", "0", "--no-warmup", "--no-webui"],
+      { detached: true, stdio: ["ignore", out, out], windowsHide: true }
+    );
+    child.unref();
+    // 子进程已经继承了句柄，父进程这份必须关掉，否则每拉起一次就泄漏一个 fd。
+    if (typeof out === "number") {
+      try {
+        fs.closeSync(out);
+      } catch {}
+    }
+  } catch (e) {
+    return { ok: false, error: String(e.message || e), ...writerSummary() };
+  }
+  for (let i = 0; i < 240; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    h = await writerHealth();
+    if (h) return { ok: true, started: true, health: h, log: logPath, ...writerSummary() };
+  }
+  return { ok: false, error: "写作模型 120 秒内没就绪（CPU 首次加载慢，稍后重试或看日志）", log: logPath, ...writerSummary() };
 }
 
 // 登录时自动拉起（计划任务要管理员，没有就落到启动文件夹）
@@ -1587,6 +1742,7 @@ async function statePayload() {
     agents,
     writeBlocked: WRITE_BLOCKED,
     warnings: APPLY_WARNINGS.slice(-8),
+    writer: { ...writerSummary(), health: await writerHealth() },
     stats: {
       detected: detected.length,
       total: agents.length,
@@ -1617,7 +1773,7 @@ async function statePayload() {
     devEnv: dev,
     meta: {
       tool: "POJIA-STUDIO",
-      version: "1.2.6",
+      version: APP_VERSION,
       port: PORT,
       dshHome: DSH_HOME,
       sectionsDir: SEC_DIR,
@@ -1693,6 +1849,25 @@ const server = http.createServer(async (req, res) => {
     if (p === "/api/dev-env") {
       const force = url.searchParams.get("refresh") === "1";
       return json(res, 200, await devEnvChecks(force));
+    }
+    if (p === "/api/writer" && req.method === "GET") {
+      const h = await writerHealth();
+      return json(res, 200, { ok: !!h, health: h, ...writerSummary() });
+    }
+    if (p === "/api/writer" && req.method === "POST") {
+      const body = await readBody(req);
+      const action = String(body.action || "start");
+      if (action === "status") {
+        const h = await writerHealth();
+        return json(res, 200, { ok: !!h, health: h, ...writerSummary() });
+      }
+      const r = await ensureWriter();
+      if (r.ok) {
+        try {
+          syncWritingConfig();
+        } catch {}
+      }
+      return json(res, 200, r);
     }
     if (p === "/api/window" && req.method === "POST") {
       const body = await readBody(req);

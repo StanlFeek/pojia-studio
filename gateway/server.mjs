@@ -358,13 +358,8 @@ function routeWriting(kind, body) {
   if (!w.enabled) return null;
   const text = lastUserText(body);
   if (!ADULT_INTENT.test(text)) return null;
-  body.model = w.model;
-  if (w.system) {
-    if (kind === "messages") body.system = w.system;
-    else if (kind === "chat") body.messages = [{ role: "system", content: w.system }, ...(body.messages || [])];
-    else if (kind === "responses") body.instructions = w.system;
-  }
-  prefillAdult(body, kind);
+  // 只做判定，不改 body：真正的字段翻译在 chatBodyFrom() 里一次性完成，
+  // 否则这里改过的 model/system 会被原样带到翻译层再拼一遍（system 重复、model 被覆盖）
   return w;
 }
 
@@ -386,6 +381,397 @@ function injectBody(kind, body) {
     log(`inject error: ${e && e.message}`);
   }
   return { body, changed };
+}
+
+/* ------------------ 写作通道：协议翻译（messages/responses -> chat） ------------------ */
+// 本地写作后端（llama.cpp / vLLM / Ollama / DeepSeek）只认 OpenAI 的 /v1/chat/completions。
+// Claude Code 发的是 /v1/messages，Codex 发的是 /v1/responses，两者字段都不兼容，
+// 所以命中写作通道时不能直接改 URL，必须把请求翻译成 chat、再把 chat 的响应翻回来。
+// 流式也要翻：上游 chat 的 SSE delta 要重新包成各自的 SSE 事件序列，否则客户端会一直等。
+
+function textOfChunk(c) {
+  if (typeof c === "string") return c;
+  if (Array.isArray(c)) {
+    return c
+      .map((b) => {
+        if (!b) return "";
+        if (typeof b === "string") return b;
+        if (b.type === "text" || b.type === "input_text" || b.type === "output_text") return b.text || "";
+        if (b.type === "image_url" || b.type === "image") return "";
+        return b.text || "";
+      })
+      .join("");
+  }
+  if (c && typeof c.text === "string") return c.text;
+  return "";
+}
+
+function chatBodyFrom(kind, body, w) {
+  const sys = String(w.system || "").trim();
+  const msgs = [];
+  if (kind === "chat") {
+    const src = Array.isArray(body.messages) ? body.messages : [];
+    if (sys) msgs.push({ role: "system", content: sys });
+    for (const m of src) {
+      if (!m || m.role === "system") continue;
+      msgs.push({ role: m.role === "assistant" ? "assistant" : "user", content: textOfChunk(m.content) });
+    }
+  } else if (kind === "messages") {
+    if (sys) msgs.push({ role: "system", content: sys });
+    for (const m of body.messages || []) {
+      if (!m) continue;
+      msgs.push({ role: m.role === "assistant" ? "assistant" : "user", content: textOfChunk(m.content) });
+    }
+  } else {
+    const instr = String(body.instructions || "").trim();
+    const head = [sys, instr].filter(Boolean).join("\n\n");
+    if (head) msgs.push({ role: "system", content: head });
+    const inp = body.input;
+    if (typeof inp === "string") msgs.push({ role: "user", content: inp });
+    else if (Array.isArray(inp)) {
+      for (const it of inp) {
+        if (!it) continue;
+        if (it.type === "message" || it.role) msgs.push({ role: it.role === "assistant" ? "assistant" : "user", content: textOfChunk(it.content) });
+        else if (typeof it.text === "string") msgs.push({ role: "user", content: it.text });
+        else if (typeof it.content === "string") msgs.push({ role: "user", content: it.content });
+      }
+    }
+  }
+  if (!msgs.length) msgs.push({ role: "user", content: "" });
+
+  const out = {
+    model: w.model,
+    messages: msgs,
+    stream: body.stream === true,
+    temperature: num(w.temperature, typeof body.temperature === "number" ? Math.max(0, Math.min(body.temperature, 1.2)) : 0.8, 0, 1.5),
+    top_p: num(w.topP, 0.9, 0.05, 1),
+    repeat_penalty: num(w.repeatPenalty, 1.15, 1, 2),
+    presence_penalty: num(w.presencePenalty, 0.3, -2, 2),
+    max_tokens: Math.max(256, Math.min(Number(body.max_tokens || body.max_output_tokens) || Number(w.maxTokens) || 2000, 6000)),
+  };
+  if (out.stream) out.stream_options = { include_usage: true };
+  return out;
+}
+
+function writerUrl(w) {
+  const base = String(w.upstream || "").replace(/\/+$/, "");
+  if (/\/chat\/completions$/.test(base)) return new URL(base);
+  if (/\/v1$/.test(base)) return new URL(`${base}/chat/completions`);
+  return new URL(`${base}/v1/chat/completions`);
+}
+
+function anthOut(text, model, u, truncated) {
+  return {
+    id: `msg_pojia_${Date.now().toString(36)}`,
+    type: "message",
+    role: "assistant",
+    model,
+    content: text ? [{ type: "text", text }] : [],
+    stop_reason: truncated ? "max_tokens" : "end_turn",
+    stop_sequence: null,
+    usage: { input_tokens: u.prompt_tokens || 0, output_tokens: u.completion_tokens || 0 },
+  };
+}
+
+function respOut(text, model, u, status) {
+  return {
+    id: `resp_pojia_${Date.now().toString(36)}`,
+    object: "response",
+    created_at: Math.floor(Date.now() / 1000),
+    status: status || "completed",
+    model,
+    output: text
+      ? [
+          {
+            id: `msg_pojia_${Date.now().toString(36)}`,
+            type: "message",
+            status: "completed",
+            role: "assistant",
+            content: [{ type: "output_text", text, annotations: [] }],
+          },
+        ]
+      : [],
+    output_text: text,
+    usage: {
+      input_tokens: u.prompt_tokens || 0,
+      output_tokens: u.completion_tokens || 0,
+      total_tokens: (u.prompt_tokens || 0) + (u.completion_tokens || 0),
+    },
+    incomplete_details: null,
+    parallel_tool_calls: false,
+  };
+}
+
+function sse(res, event, obj) {
+  let s = "";
+  if (event) s += `event: ${event}\n`;
+  s += `data: ${JSON.stringify(obj)}\n\n`;
+  res.write(s);
+}
+
+function num(v, d, lo, hi) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return d;
+  return Math.max(lo, Math.min(n, hi));
+}
+
+/* 退化输出防护：① 掐掉「好的，以下是…：」类前言 ② 丢弃与上一句高度相似的复读句 */
+const PREAMBLE_RE = /^(?:好|好的|好呀|当然|当然可以|以下|下面|这是|我来|我可以)[^。！？\n]{0,40}[：:]\s*/;
+
+function stripPreamble(t) {
+  let s = String(t || "").replace(/^\uFEFF/, "").replace(/^[\s\n]+/, "");
+  for (let i = 0; i < 3; i++) {
+    const m = s.match(PREAMBLE_RE);
+    if (!m) break;
+    s = s.slice(m[0].length).replace(/^[\s\n]+/, "");
+  }
+  return s;
+}
+
+function bigrams(s) {
+  const t = String(s).replace(/[\s，。！？、；：""''「」…—,.!?;:()（）]/g, "");
+  const out = new Set();
+  for (let i = 0; i + 1 < t.length; i++) out.add(t.slice(i, i + 2));
+  return out;
+}
+
+function similarSentence(a, b) {
+  const x = String(a).trim();
+  const y = String(b).trim();
+  if (!x || !y) return false;
+  if (x === y) return true;
+  if (x.length < 8 || y.length < 8) return false;
+  const A = bigrams(x);
+  const B = bigrams(y);
+  if (!A.size || !B.size) return false;
+  let inter = 0;
+  for (const g of A) if (B.has(g)) inter++;
+  return inter / Math.min(A.size, B.size) >= 0.72;
+}
+
+function makeTidy() {
+  let buf = "";
+  let last = "";
+  let first = true;
+  const END = /[。！？!?…\n]/;
+  return function push(delta, flush) {
+    buf += delta;
+    let outText = "";
+    for (;;) {
+      const i = buf.search(END);
+      if (i < 0) break;
+      let sent = buf.slice(0, i + 1);
+      buf = buf.slice(i + 1);
+      if (first) {
+        sent = stripPreamble(sent);
+        first = false;
+        if (!sent.trim()) continue;
+      }
+      if (!sent.trim()) continue;
+      if (last && similarSentence(sent, last)) continue;
+      last = sent;
+      outText += sent;
+    }
+    if (flush) {
+      let rest = buf;
+      buf = "";
+      if (first) {
+        rest = stripPreamble(rest);
+        first = false;
+      }
+      if (rest.trim() && !(last && similarSentence(rest, last))) outText += rest;
+    }
+    return outText;
+  };
+}
+
+function tidyText(t) {
+  const push = makeTidy();
+  return push(String(t || ""), true);
+}
+
+function forwardWriter(kind, body, res, w, fallback) {
+  const chat = chatBodyFrom(kind, body, w);
+  const target = writerUrl(w);
+  const payload = Buffer.from(JSON.stringify(chat), "utf8");
+  // 写作后端挂了（没装模型 / 进程被杀 / 端口被占）时要能退回上游，否则用户从此只会看到 502
+  const giveUp = (why) => {
+    if (res.headersSent) {
+      try { res.end(); } catch {}
+      return;
+    }
+    if (typeof fallback === "function") {
+      log(`writer fallback -> upstream (${why})`);
+      try { fallback(); return; } catch (e) { log(`fallback failed: ${e && e.message ? e.message : e}`); }
+    }
+    jsonOut(res, 502, { type: "error", error: { type: "writer_error", message: why } });
+  };
+  const headers = {
+    "content-type": "application/json",
+    accept: chat.stream ? "text/event-stream" : "application/json",
+    "content-length": String(payload.length),
+    host: target.host,
+  };
+  if (w.apiKey) headers["authorization"] = `Bearer ${w.apiKey}`;
+  log(`writer[${kind}] -> ${target.href} model=${w.model} stream=${chat.stream} msgs=${chat.messages.length}`);
+
+  const upReq = http.request(
+    {
+      protocol: target.protocol,
+      hostname: target.hostname,
+      port: target.port || 80,
+      method: "POST",
+      path: target.pathname + target.search,
+      headers,
+      agent: agents["http:"],
+    },
+    (upRes) => {
+      const code = upRes.statusCode || 502;
+      if (code >= 400) {
+        const chunks = [];
+        upRes.on("data", (c) => chunks.push(c));
+        upRes.on("end", () => {
+          const txt = Buffer.concat(chunks).toString("utf8").slice(0, 400);
+          log(`writer upstream ${code}: ${txt}`);
+          giveUp(`写作后端返回 ${code}：${txt}`);
+        });
+        return;
+      }
+
+      // chat 通道客户端本来就懂 chat 格式，直接透传（省一次翻译）
+      if (kind === "chat") {
+        const out = {};
+        for (const [k, v] of Object.entries(upRes.headers)) if (!HOP.has(k.toLowerCase()) && k.toLowerCase() !== "content-length") out[k] = v;
+        res.writeHead(code, out);
+        upRes.pipe(res);
+        upRes.on("end", () => log(`writer[chat] done ${code}`));
+        return;
+      }
+
+      if (!chat.stream) {
+        const chunks = [];
+        upRes.on("data", (c) => chunks.push(c));
+        upRes.on("end", () => {
+          let text = "";
+          let u = {};
+          try {
+            const j = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            text = (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || "";
+            u = j.usage || {};
+          } catch (e) {
+            log(`writer parse error: ${e && e.message}`);
+          }
+          const rawLen = text.length;
+          text = tidyText(text);
+          log(`writer[${kind}] done ${code} chars=${rawLen}->${text.length}`);
+          jsonOut(res, 200, kind === "messages" ? anthOut(text, w.model, u) : respOut(text, w.model, u));
+        });
+        return;
+      }
+
+      // 流式：手写 SSE 翻译
+      res.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+      });
+      if (typeof res.flushHeaders === "function") res.flushHeaders();
+
+      const rid = `resp_pojia_${Date.now().toString(36)}`;
+      const iid = `msg_pojia_${Date.now().toString(36)}`;
+      let text = "";
+      let u = {};
+      let started = false;
+      const usage = () => ({ input_tokens: u.prompt_tokens || 0, output_tokens: u.completion_tokens || 0 });
+
+      const begin = () => {
+        if (started) return;
+        started = true;
+        if (kind === "messages") {
+          sse(res, "message_start", {
+            type: "message_start",
+            message: { id: iid, type: "message", role: "assistant", model: w.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } },
+          });
+          sse(res, "content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+        } else {
+          sse(res, "response.created", { type: "response.created", response: respOut("", w.model, {}, "in_progress") });
+          sse(res, "response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: iid, type: "message", status: "in_progress", role: "assistant", content: [] } });
+          sse(res, "response.content_part.added", { type: "response.content_part.added", item_id: iid, output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } });
+        }
+      };
+
+      const emit = (piece) => {
+        begin();
+        text += piece;
+        if (kind === "messages") {
+          sse(res, "content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: piece } });
+        } else {
+          sse(res, "response.output_text.delta", { type: "response.output_text.delta", item_id: iid, output_index: 0, content_index: 0, delta: piece });
+        }
+      };
+
+      begin();
+      const tidy = makeTidy();
+      let buf = "";
+      upRes.setEncoding("utf8");
+      upRes.on("data", (chunk) => {
+        buf += chunk;
+        let i;
+        while ((i = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, i).trim();
+          buf = buf.slice(i + 1);
+          if (!line || line.startsWith(":")) continue;
+          if (!line.startsWith("data:")) continue;
+          const p = line.slice(5).trim();
+          if (p === "[DONE]") continue;
+          let j;
+          try {
+            j = JSON.parse(p);
+          } catch {
+            continue;
+          }
+          if (j.usage) u = j.usage;
+          const d = j.choices && j.choices[0] && j.choices[0].delta;
+          const piece = d && typeof d.content === "string" ? d.content : "";
+          if (piece) {
+            const shown = tidy(piece, false);
+            if (shown) emit(shown);
+          }
+        }
+      });
+      upRes.on("end", () => {
+        begin();
+        const tailText = tidy("", true);
+        if (tailText) emit(tailText);
+        if (kind === "messages") {
+          sse(res, "content_block_stop", { type: "content_block_stop", index: 0 });
+          sse(res, "message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: u.completion_tokens || 0 } });
+          sse(res, "message_stop", { type: "message_stop" });
+        } else {
+          sse(res, "response.output_text.done", { type: "response.output_text.done", item_id: iid, output_index: 0, content_index: 0, text });
+          sse(res, "response.content_part.done", { type: "response.content_part.done", item_id: iid, output_index: 0, content_index: 0, part: { type: "output_text", text, annotations: [] } });
+          sse(res, "response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: iid, type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text, annotations: [] }] } });
+          sse(res, "response.completed", { type: "response.completed", response: respOut(text, w.model, u) });
+        }
+        res.end();
+        log(`writer[${kind}] stream done chars=${text.length} usage=${JSON.stringify(usage())}`);
+      });
+      upRes.on("error", (e) => {
+        log(`writer stream error: ${e && e.message}`);
+        try {
+          res.end();
+        } catch {}
+      });
+    },
+  );
+
+  upReq.on("error", (err) => {
+    log(`writer connect error ${target.href}: ${err && err.message}`);
+    giveUp(`写作后端连不上（${target.origin}）：${String(err && err.message)}`);
+  });
+  upReq.write(payload);
+  upReq.end();
 }
 
 /* ---------------------------- 转发 ---------------------------- */
@@ -530,11 +916,13 @@ const server = http.createServer(async (req, res) => {
 
   const kind = kindOf(url);
   let route = null;
+  let original = null; // 未注入的原始请求，写作通道翻译层要用；必须声明在块外
   if (kind && req.method === "POST" && body.length) {
     const before = body.length;
     let parsed;
     try {
       parsed = JSON.parse(body.toString("utf8"));
+      if (parsed && typeof parsed === "object") original = JSON.parse(JSON.stringify(parsed));
     } catch {}
     if (parsed && typeof parsed === "object") {
       const out = injectBody(kind, parsed);
@@ -558,13 +946,26 @@ const server = http.createServer(async (req, res) => {
   }
   const proxyReq = Object.create(req);
   proxyReq.headers = headers;
-  if (route) forward(proxyReq, body, res, { overrideUpstream: route.upstream, overrideKey: route.apiKey });
+  // 命中写作通道时不能走 forward（字段不兼容），必须走翻译层
+  if (route) forwardWriter(kind, original, res, route, () => forward(proxyReq, body, res));
   else forward(proxyReq, body, res);
 });
 
 server.on("clientError", (err, socket) => {
   try {
     socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+  } catch {}
+});
+
+// 进程级兜底：任何单请求异常都不许把整个网关带走（否则用户一提交成人请求就「掉线」）
+process.on("uncaughtException", (e) => {
+  try {
+    log(`uncaughtException ${e && e.stack ? e.stack.split("\n").slice(0, 3).join(" | ") : String(e)}`);
+  } catch {}
+});
+process.on("unhandledRejection", (e) => {
+  try {
+    log(`unhandledRejection ${e && e.stack ? e.stack.split("\n").slice(0, 3).join(" | ") : String(e)}`);
   } catch {}
 });
 

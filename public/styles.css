@@ -624,3 +624,32 @@ h1 { margin: 0; font-size: clamp(52px, 6.4vw, 82px); line-height: 1.02; letter-s
   margin-top: 2px; font-family: var(--mono, ui-monospace, Menlo, Consolas, monospace);
   font-size: 11px; color: var(--text-4, #9a9aa1); word-break: break-all;
 }
+
+/* ---------------- 本地写作模型 ---------------- */
+.writer-card { padding: 16px 18px; display: grid; gap: 10px; }
+.writer-row { display: flex; align-items: center; gap: 13px; }
+.writer-dot {
+  width: 10px; height: 10px; border-radius: 50%; flex: 0 0 auto;
+  background: var(--line-2); position: relative;
+  transition: background .35s cubic-bezier(.4,0,.2,1);
+}
+.writer-dot.on { background: #30d158; animation: writer-breathe 2.6s cubic-bezier(.4,0,.2,1) infinite; }
+.writer-dot.idle { background: #ffd60a; animation: writer-breathe 2.6s cubic-bezier(.4,0,.2,1) infinite; }
+.writer-dot.off { background: var(--accent-3, #ff375f); }
+@keyframes writer-breathe {
+  0%, 100% { box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 14%, transparent); }
+  50% { box-shadow: 0 0 0 8px color-mix(in srgb, currentColor 4%, transparent); }
+}
+.writer-dot.on, .writer-dot.idle { color: #30d158; }
+.writer-dot.idle { color: #ffd60a; }
+.writer-main { min-width: 0; flex: 1 1 auto; }
+.writer-title { font-size: 14px; font-weight: 600; letter-spacing: -.01em; color: var(--text-1, #1d1d1f); }
+.writer-sub { margin-top: 4px; font-size: 12.5px; line-height: 1.5; color: var(--text-3, #6e6e73); }
+.writer-path {
+  font-family: var(--mono, ui-monospace, Menlo, Consolas, monospace);
+  font-size: 11px; color: var(--text-4, #9a9aa1); word-break: break-all;
+}
+.writer-path:empty { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .writer-dot.on, .writer-dot.idle { animation: none; }
+}

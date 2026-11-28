@@ -247,6 +247,25 @@
         </div>
         <div class="env-list card" id="env-list"></div>
       </div>
+
+      <div class="env-block">
+        <div class="env-block-head">
+          <h2>本地写作模型</h2>
+          <p>上游模型撞不动的内容，交给本机写手：llama.cpp + abliterated GGUF，纯 CPU 推理，不出网。点「拉起写手」自动起服务并把网关写作通道指过来。</p>
+        </div>
+        <div class="writer-card card" id="writer-card">
+          <div class="writer-row">
+            <span class="writer-dot" id="writer-dot"></span>
+            <div class="writer-main">
+              <div class="writer-title" id="writer-title">检测中…</div>
+              <div class="writer-sub" id="writer-sub"></div>
+            </div>
+            <button class="btn tiny primary" id="btn-writer-start"><svg><use href="#i-bolt"/></svg>拉起写手</button>
+          </div>
+          <div class="writer-path" id="writer-path"></div>
+        </div>
+      </div>
+
       <div class="env-foot card">
         <h3>生效时机</h3>
         <ul>

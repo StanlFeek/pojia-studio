@@ -369,6 +369,86 @@ async function loadDevEnv(force) {
   }
 }
 
+/* ---------------- 渲染：本地写作模型 ---------------- */
+function baseName(p) {
+  return String(p || "").split(/[\\/]/).pop() || "";
+}
+
+function setWriterBtn(label) {
+  const b = $("#btn-writer-start");
+  if (!b) return;
+  b.innerHTML = `<svg><use href="#i-bolt"/></svg>${esc(label)}`;
+}
+
+function renderWriter(d) {
+  const card = $("#writer-card");
+  if (!card) return;
+  const w = (d && d.writer) || (state.data && state.data.writer);
+  const dot = $("#writer-dot");
+  if (!w) {
+    dot.className = "writer-dot";
+    $("#writer-title").textContent = "未检测";
+    $("#writer-sub").textContent = "点「重新检测」拉一次状态";
+    return;
+  }
+  const h = w.health;
+  const ready = !!(w.exe && w.model);
+  dot.className = "writer-dot " + (h ? "on" : ready ? "idle" : "off");
+  if (h) {
+    $("#writer-title").textContent = "写手在线，已接管成人向请求";
+    $("#writer-sub").textContent = `端口 ${w.port} · ${baseName(h.model) || baseName(w.model)} · 本地推理，不出网`;
+    setWriterBtn("重启写手");
+  } else if (ready) {
+    $("#writer-title").textContent = "写手未启动";
+    $("#writer-sub").textContent = `${(w.models || []).length} 个模型就绪 · ${baseName(w.model)} · 7B 在 CPU 上约 6 tok/s`;
+    setWriterBtn("拉起写手");
+  } else if (w.exe) {
+    $("#writer-title").textContent = "缺模型文件";
+    $("#writer-sub").textContent = "有 llama-server.exe，但没有 GGUF：把 abliterated 模型放进 writer\\models";
+    setWriterBtn("重新检测");
+  } else {
+    $("#writer-title").textContent = "写手未安装";
+    $("#writer-sub").textContent = "缺 llama-server.exe：放到 writer\\bin 下，或点这里用默认路径";
+    setWriterBtn("重新检测");
+  }
+  $("#writer-path").textContent = h ? `基址 ${h.base}${w.exe ? " · " + w.exe : ""}` : w.exe || "";
+}
+
+let writerBusy = false;
+
+async function startWriter(force) {
+  if (writerBusy) return;
+  writerBusy = true;
+  setWriterBtn(force ? "启动中…" : "检测中…");
+  $("#btn-writer-start").disabled = true;
+  try {
+    const r = await api("/api/writer", { action: "start" });
+    if (r.ok) {
+      toast(r.already ? "写手本来就在跑" : "写手已就绪，成人向请求会走本地模型", "ok");
+    } else {
+      toast(r.error || "写手没起来", "err");
+    }
+    if (state.data) {
+      state.data.writer = { ...r, health: r.health || null };
+      renderWriter(state.data);
+    }
+    refresh();
+  } catch (err) {
+    toast(`写手启动失败：${err.message}`, "err");
+  } finally {
+    writerBusy = false;
+    $("#btn-writer-start").disabled = false;
+  }
+}
+
+async function loadWriter() {
+  try {
+    const r = await api("/api/writer");
+    if (state.data) state.data.writer = r;
+    renderWriter(state.data);
+  } catch {}
+}
+
 /* ---------------- 一键安装 ---------------- */
 const install = { running: false, total: 0, index: 0, current: "", log: [], results: [], timer: null };
 
@@ -460,6 +540,7 @@ function renderEnv() {
       ${e.hint ? `<span class="env-h">${esc(e.hint)}</span>` : ""}
     </div>`).join("");
   renderEnvTime(d.devEnv && d.devEnv.at);
+  renderWriter(d);
 }
 
 /* ---------------- 渲染：用户卡 ---------------- */
@@ -791,6 +872,8 @@ function bind() {
     renderDevEnv(state.data);
   });
   $("#btn-dev-install").addEventListener("click", () => startInstall());
+  const wb = $("#btn-writer-start");
+  if (wb) wb.addEventListener("click", () => startWriter(true));
   $("#btn-log-toggle").addEventListener("click", () => {
     const wrap = $("#install-log");
     const closed = wrap.dataset.closed === "1";
