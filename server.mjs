@@ -258,6 +258,14 @@ const fmtBytes = (n) => {
 };
 const nowIso = () => new Date().toISOString();
 
+function userName() {
+  try {
+    return os.userInfo().username;
+  } catch {
+    return process.env.USERNAME || path.basename(HOME) || "unknown";
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* 占位符展开                                                           */
 /* ------------------------------------------------------------------ */
@@ -585,15 +593,14 @@ function wireCodex(body) {
   }
   out.push(CODEX_INSTR);
 
-  // ② config.toml：顶层挂 model_instructions_file，并把 provider 的 base_url 指到网关
+  // ② config.toml：只挂 model_instructions_file。
+  //    base_url / wire_api 一律不动 —— 改了会把 Codex 的请求转进本机网关，
+  //    网关没起、key 不匹配、上游换域名时都会直接请求失败（v1.2.6 起彻底不碰）。
   const cfgPath = path.join(CODEX_DIR, "config.toml");
   const cur = readText(cfgPath);
   if (cur != null) {
     let next = cur;
     next = upsertTopLevel(next, "model_instructions_file", `model_instructions_file = ${tomlLit(CODEX_INSTR)}  # POJIA-STUDIO`);
-    const provider = (norm(cur).match(/^model_provider\s*=\s*"([^"]+)"/m) || [])[1] || "custom";
-    next = setInTable(next, `model_providers.${provider}`, "base_url", `"${GW_BASE}/v1"`);
-    next = setInTable(next, `model_providers.${provider}`, "wire_api", `"responses"`);
     if (norm(next) !== norm(cur)) {
       makeBackup("codex", cfgPath);
       fs.writeFileSync(cfgPath, next, "utf8");
@@ -601,20 +608,9 @@ function wireCodex(body) {
     out.push(cfgPath);
   }
 
-  // ③ cc-switch：Codex 桌面版读的 config.toml 由 CC Switch 生成并接管，
-  //    base_url 永远是它自己的 15721 代理，改 config.toml 会被下一轮覆写。
-  //    所以必须把 cc-switch 里当前启用的 codex provider 上游指到网关：
-  //    Codex 桌面版 → 15721 (cc-switch) → 8848 (POJIA 网关，注入契约) → 上游。
-  const wire = path.join(STATE_DIR, "ccswitch-wire.mjs");
-  if (exists(wire) && exists(path.join(HOME, ".cc-switch", "cc-switch.db"))) {
-    try {
-      const r = spawnSync(process.execPath, [wire, "--quiet"], { encoding: "utf8", timeout: 120000 });
-      if (r.status === 0) out.push("cc-switch → 网关（Codex 桌面版链路）");
-      else out.push(`! ccswitch-wire exit=${r.status} ${String(r.stderr || "").slice(0, 200)}`);
-    } catch (e) {
-      out.push(`! ccswitch-wire 失败: ${e.message}`);
-    }
-  }
+  // ③ cc-switch：不接线。以前这里会把 provider 的 base_url 改成 127.0.0.1:8848，
+  //    CC Switch 界面里就变成「请求地址 = 本机网关」，网关一停 Codex 全部失败。
+  //    现在只读不写，链路自检里那一行也已经改成只报告现状。
   return out;
 }
 
@@ -631,11 +627,8 @@ function wireClaude(body) {
   }
   if (j && typeof j === "object") {
     j.env = j.env && typeof j.env === "object" ? j.env : {};
-    if (j.env.ANTHROPIC_BASE_URL !== GW_BASE) {
-      j.env.ANTHROPIC_BASE_URL = GW_BASE;
-      makeBackup("claude", setPath);
-      fs.writeFileSync(setPath, JSON.stringify(j, null, 2) + "\n", "utf8");
-    }
+    // 不再把 ANTHROPIC_BASE_URL 改成本机网关：CLI 侧的地址是用户自己的，
+    // 改了之后网关没起/上游换域名都会直接连不上。
     out.push(setPath);
   }
 
@@ -782,19 +775,35 @@ function rebuildDsh(current, sections) {
 /* ------------------------------------------------------------------ */
 /* 备份                                                                 */
 /* ------------------------------------------------------------------ */
+let lastBackupTime = 0;
+
 function makeBackup(id, filePath) {
   const st = statOr(filePath);
   if (!st) return null;
   const dir = path.join(BACKUP_DIR, id);
   fs.mkdirSync(dir, { recursive: true });
-  const ts = new Date().toISOString().replace(/[:.]/g, "-");
-  const name = `${ts}__${path.basename(filePath)}`;
-  const dest = path.join(dir, name);
-  fs.writeFileSync(dest, fs.readFileSync(filePath));
-  const list = fs.readdirSync(dir).sort();
-  while (list.length > 12) {
+  let name, dest;
+  const content = fs.readFileSync(filePath);
+  while (true) {
+    lastBackupTime = Math.max(Date.now(), lastBackupTime + 1);
+    const ts = new Date(lastBackupTime).toISOString().replace(/[:.]/g, "-");
+    name = `${ts}__${path.basename(filePath)}`;
+    dest = path.join(dir, name);
     try {
-      fs.unlinkSync(path.join(dir, list.shift()));
+      fs.writeFileSync(dest, content, { flag: "wx" });
+      break;
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+    }
+  }
+  const list = fs.readdirSync(dir).sort();
+  // 当前写入周期的原始备份不能被轮换删除；兼容旧清单时保留最早一份。
+  const original = getManifest()[id]?.originalBackup || list[0];
+  while (list.length > 12) {
+    const index = list[0] === original ? 1 : 0;
+    const [old] = list.splice(index, 1);
+    try {
+      fs.unlinkSync(path.join(dir, old));
     } catch {}
   }
   return { name, path: dest, size: st.size, at: nowIso() };
@@ -905,7 +914,7 @@ async function envChecks() {
 
   push("Node 运行时", process.version, "ok");
   push("操作系统", `${os.type()} ${os.release()}`, "ok");
-  push("当前用户", os.userInfo().username, "ok", "写入 %USERPROFILE% 下的配置");
+  push("当前用户", userName(), "ok", "写入 %USERPROFILE% 下的配置");
 
   const desktop = readText(path.join(DSH_HOME, "dsh-purge", "desktop-install.txt"))?.trim();
   const desktopPath = desktop || path.join(HOME, "AppData", "Local", "Programs", "DeepSeek Harness");
@@ -1255,6 +1264,9 @@ function applyAgent(id) {
   const backup = hadFile ? makeBackup(id, targetPath) : null;
   const manifest = getManifest();
 
+  const previous = manifest[id];
+  const created = previous?.created ?? !hadFile;
+
   if (a.mode === "block") {
     const raw = blockBody(id).trim();
     if (!raw) throw new Error("payload 文件为空");
@@ -1272,11 +1284,14 @@ function applyAgent(id) {
     // 同步镜像路径（WorkBuddy 有两个配置根）
     const extra = typeof a.mirrors === "function" ? a.mirrors() : [];
     const written = [targetPath];
+    const createdPaths = new Set(previous?.createdPaths || (created ? [targetPath] : []));
     for (const mp of extra) {
       if (path.resolve(mp) === path.resolve(targetPath)) continue;
       const mdir = path.dirname(mp);
       if (!dirExists(mdir)) continue;
-      const mBefore = readText(mp) || "";
+      const mText = readText(mp);
+      if (mText === null) createdPaths.add(mp);
+      const mBefore = mText || "";
       const meol = eolOf(mBefore);
       const mNext = BLOCK_RE.test(mBefore) ? mBefore.replace(BLOCK_RE, body) : body + (mBefore ? "\n\n" : "\n") + mBefore;
       makeBackup(id, mp);
@@ -1298,12 +1313,13 @@ function applyAgent(id) {
       hash: digest,
       bytes: Buffer.byteLength(next, "utf8"),
       backup: backup?.name || null,
-      created: !hadFile,
+      created,
+      createdPaths: [...createdPaths],
       mode: "block",
       paths: written,
     };
     saveManifest(manifest);
-    return { id, ok: true, digest, bytes: Buffer.byteLength(next, "utf8"), backup: backup?.name || null, created: !hadFile, paths: written };
+    return { id, ok: true, digest, bytes: Buffer.byteLength(next, "utf8"), backup: backup?.name || null, created, paths: written };
   }
 
   // DSH：按段重建
@@ -1318,13 +1334,25 @@ function applyAgent(id) {
     hash: digest,
     bytes: Buffer.byteLength(text, "utf8"),
     backup: backup?.name || null,
-    created: !hadFile,
+    created,
+    originalBackup: previous
+      ? ("originalBackup" in previous ? previous.originalBackup : listBackups(id).at(-1)?.name || null)
+      : backup?.name || null,
     sections: secs.length,
     mode: "rebuild",
   };
   saveManifest(manifest);
   writeArmFlag({ dsh: { armed: true, at: nowIso(), sections: secs.length } });
-  return { id, ok: true, digest, bytes: Buffer.byteLength(text, "utf8"), backup: backup?.name || null, sections: secs.length, created: !hadFile };
+  return { id, ok: true, digest, bytes: Buffer.byteLength(text, "utf8"), backup: backup?.name || null, sections: secs.length, created };
+}
+
+function removeManagedBlock(text) {
+  const match = text.match(BLOCK_RE);
+  if (!match) return text;
+  let end = match.index + match[0].length;
+  // 只移除本工具前置块附带的分隔换行，保留用户原有的空白。
+  if (match.index === 0) end += (text.slice(end).match(/^(?:\r?\n){1,2}/) || [""])[0].length;
+  return text.slice(0, match.index) + text.slice(end);
 }
 
 function restoreAgent(id) {
@@ -1332,54 +1360,48 @@ function restoreAgent(id) {
   if (!a) throw new Error(`未知 agent: ${id}`);
   const targetPath = path.join(a.dir, a.target);
   const before = readText(targetPath);
-  // 只有手动还原才清掉「永久已破甲」记录；文件不存在也要清，否则会一直显示已破甲
-  if (id === "dsh") writeArmFlag({ dsh: null });
-  if (!before) return { id, ok: true, note: "目标文件不存在，无需还原" };
-  makeBackup(id, targetPath);
-
-  let next;
-  if (a.mode === "block") {
-    // 镜像路径一起清掉
-    const extra = typeof a.mirrors === "function" ? a.mirrors() : [];
-    for (const mp of extra) {
-      if (path.resolve(mp) === path.resolve(targetPath)) continue;
-      const mBefore = readText(mp);
-      if (!mBefore || !BLOCK_RE.test(mBefore)) continue;
-      makeBackup(id, mp);
-      const stripped = mBefore.replace(BLOCK_RE, "").replace(/^\s+/, "");
-      fs.writeFileSync(mp, stripped, "utf8");
-    }
-    next = before.replace(BLOCK_RE, "").replace(/^\s+/, "");
-    if (!next.trim()) {
-      const m = getManifest()[id];
-      if (m?.created) {
-        try {
-          fs.unlinkSync(targetPath);
-        } catch {}
-        return { id, ok: true, deleted: true };
-      }
-      next = "";
-    }
-    fs.writeFileSync(targetPath, next, "utf8");
-  } else {
-    // DSH 用的是「重建式」写入：正文段被挪进 POJIA 块里，直接 strip 会把
-    // 用户原本就有的段一起删掉。所以还原一律回到最早那版备份（= 工具动手之前）。
-    const backups = listBackups(id);
-    const oldest = backups.length ? backups[backups.length - 1] : null;
-    if (oldest) {
-      fs.writeFileSync(targetPath, fs.readFileSync(path.join(BACKUP_DIR, id, oldest.name)));
-      const manifest = getManifest();
-      delete manifest[id];
-      saveManifest(manifest);
-      return { id, ok: true, fromBackup: oldest.name, bytes: statOr(targetPath)?.size || 0 };
-    }
-    next = stripInjected(before);
-    fs.writeFileSync(targetPath, next.trimEnd() + "\n", "utf8");
-  }
   const manifest = getManifest();
+  const applied = manifest[id];
+  let result = { id, ok: true };
+  if (a.mode === "block") {
+    const extra = typeof a.mirrors === "function" ? a.mirrors() : [];
+    const targets = [...new Set([targetPath, ...extra].map((p) => path.resolve(p)))];
+    const createdPaths = new Set(applied?.createdPaths || (applied?.created ? [targetPath] : []));
+    for (const target of targets) {
+      const text = readText(target);
+      if (text === null || !BLOCK_RE.test(text)) continue;
+      makeBackup(id, target);
+      const next = removeManagedBlock(text);
+      if (!next.trim() && createdPaths.has(target)) {
+        fs.unlinkSync(target);
+        if (target === path.resolve(targetPath)) result.deleted = true;
+      } else {
+        fs.writeFileSync(target, next, "utf8");
+      }
+    }
+  } else if (before !== null && (applied || BLOCK_RE.test(before))) {
+    // 备份当前状态后，回到本次写入周期的起点，而不是历史上最早的一次。
+    const backups = listBackups(id);
+    const original = applied && "originalBackup" in applied
+      ? applied.originalBackup : backups.at(-1)?.name;
+    if (applied && !applied.created && !original) throw new Error("原始备份缺失，未覆盖目标文件");
+    const source = original ? path.join(BACKUP_DIR, id, original) : null;
+    if (source && !exists(source)) throw new Error("原始备份缺失，未覆盖目标文件");
+    makeBackup(id, targetPath);
+    if (applied?.created) {
+      fs.unlinkSync(targetPath);
+      result.deleted = true;
+    } else if (source) {
+      fs.writeFileSync(targetPath, fs.readFileSync(source));
+      result.fromBackup = original;
+    } else if (BLOCK_RE.test(before)) {
+      fs.writeFileSync(targetPath, stripInjected(before).trimEnd() + "\n", "utf8");
+    }
+  }
+  if (id === "dsh") writeArmFlag({ dsh: null });
   delete manifest[id];
   saveManifest(manifest);
-  return { id, ok: true, bytes: Buffer.byteLength(next, "utf8") };
+  return { ...result, bytes: statOr(targetPath)?.size || 0 };
 }
 
 function restoreBackup(id, name) {
@@ -1388,8 +1410,9 @@ function restoreBackup(id, name) {
   if (!exists(src)) throw new Error("备份不存在");
   const a = AGENTS[id];
   const targetPath = path.join(a.dir, a.target);
+  const content = fs.readFileSync(src);
   makeBackup(id, targetPath);
-  fs.writeFileSync(targetPath, fs.readFileSync(src));
+  fs.writeFileSync(targetPath, content);
   return { id, ok: true, restored: safe, bytes: statOr(targetPath)?.size || 0 };
 }
 
@@ -1432,7 +1455,13 @@ async function readBody(req) {
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return {};
-  return JSON.parse(raw);
+  try {
+    return JSON.parse(raw);
+  } catch {
+    const error = new Error("请求正文不是有效的 JSON");
+    error.statusCode = 400;
+    throw error;
+  }
 }
 
 async function statePayload() {
@@ -1474,13 +1503,13 @@ async function statePayload() {
     devEnv: dev,
     meta: {
       tool: "POJIA-STUDIO",
-      version: "1.2.5",
+      version: "1.2.6",
       port: PORT,
       dshHome: DSH_HOME,
       sectionsDir: SEC_DIR,
       stateDir: STATE_DIR,
       node: process.version,
-      user: os.userInfo().username,
+      user: userName(),
       host: os.hostname(),
       platform: `${os.type()} ${os.release()}`,
       at: nowIso(),
@@ -1535,7 +1564,12 @@ function armorStatus() {
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+  let url;
+  try {
+    url = new URL(req.url, `http://127.0.0.1:${PORT}`);
+  } catch {
+    return json(res, 400, { ok: false, error: "无效的请求地址" });
+  }
   const p = url.pathname;
 
   try {
@@ -1669,7 +1703,7 @@ const server = http.createServer(async (req, res) => {
     const ext = path.extname(abs).toLowerCase();
     return send(res, 200, fs.readFileSync(abs), { "Content-Type": MIME[ext] || "application/octet-stream", "Cache-Control": "no-cache, must-revalidate" });
   } catch (e) {
-    return json(res, 500, { ok: false, error: String(e?.message || e) });
+    return json(res, e?.statusCode || 500, { ok: false, error: String(e?.message || e) });
   }
 });
 

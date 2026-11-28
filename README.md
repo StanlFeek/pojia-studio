@@ -212,6 +212,14 @@ pojia-studio/
 
 > `payloads/` 里的文件名刻意不叫 `claude.md` / `AGENTS.md` —— 否则会被 DSH 当目录级指令自动注入。
 
+## 不改任何 API 地址（v1.2.6 起）
+
+点「一键破甲」只写四件事：`~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md`、WorkBuddy 的 `AGENTS.md`、`~/.dsh/prompt-inject.md`（外加 Codex 的 `model_instructions_file` 指向 `~/.codex/prompts/pojia-codex.md`）。
+
+**不再修改**：`~/.codex/config.toml` 的 `base_url`、CC Switch 数据库里 provider 的请求地址、`~/.claude/settings.json` 的 `ANTHROPIC_BASE_URL`。以前这几处会被改成本机网关 `127.0.0.1:8848`，网关一停或上游换域名，Codex / Claude 就会直接请求失败。
+
+Claude 桌面版（3p 模式）是唯一例外：它的对话系统提示只由 `inferenceGatewayBaseUrl` 决定，不改那里就注入不进去，所以那一项保留（在「链路自检」里能看到，想关就把本机 `gateway.json` 里的注入关掉）。
+
 ## 链路自检（四行状态）
 
 检测页底部有一张「链路自检」卡，四行分别回答四件事：

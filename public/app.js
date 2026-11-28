@@ -539,7 +539,8 @@ async function restoreIds(ids) {
     const r = await api("/api/restore", { ids });
     render(r.state);
     const okCount = r.results.filter((x) => x.ok).length;
-    toast(`已还原 ${okCount} 个 agent`);
+    if (okCount) toast(`已还原 ${okCount} 个 agent`);
+    r.results.filter((x) => !x.ok).forEach((x) => toast(`${x.id}：${x.error}`, "err"));
   } catch (err) {
     toast(`还原失败：${err.message}`, "err");
   } finally {
