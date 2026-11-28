@@ -30,7 +30,7 @@ import crypto from "node:crypto";
 import { readFileSync as rfSyncBuild, statSync } from "node:fs";
 import https from "node:https";
 import zlib from "node:zlib";
-import { readFileSync, existsSync, appendFileSync } from "node:fs";
+import { readFileSync, existsSync, appendFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, URL } from "node:url";
 
@@ -82,10 +82,36 @@ function fullContract() {
   return t ? `${c}\n\n${t}` : c;
 }
 
+const LOG_MAX = 2 * 1024 * 1024;
+let _lastRotate = 0;
+function rotateLog() {
+  const now = Date.now();
+  if (now - _lastRotate < 30000) return; // 30s 才检查一次，别每次写日志都 stat
+  _lastRotate = now;
+  let st = null;
+  try {
+    st = statSync(LOG_PATH);
+  } catch {
+    return;
+  }
+  if (!st || st.size < LOG_MAX) return;
+  try {
+    renameSync(LOG_PATH, LOG_PATH + ".1");
+  } catch {}
+  try {
+    writeFileSync(LOG_PATH, `[${new Date().toISOString()}] log rotated (>2MB), previous kept as gateway.log.1\n`);
+  } catch {}
+}
+
 function log(line) {
   const row = `[${new Date().toISOString()}] ${line}\n`;
   try {
     appendFileSync(LOG_PATH, row);
+  } catch {}
+  // 轮转：长时间开着网关会把日志写成一个无界文件（每次请求至少 1 行），
+  // 超过 2MB 就挪成 gateway.log.1，只留一代，够排查且不会吃满磁盘。
+  try {
+    rotateLog();
   } catch {}
 }
 
@@ -345,6 +371,17 @@ function writingCfg() {
       apiKey: String(j.apiKey || "").trim(),
       model: String(j.model || "").trim(),
       system: typeof j.system === "string" ? j.system : "",
+      // 下面这些是可选项。以前只挑 5 个字段返回，导致 writing.json 里写的
+      // temperature / temperature 之类采样参数全部被丢掉、永远走默认值 —— 静默失效。
+      temperature: j.temperature,
+      topP: j.topP !== undefined ? j.topP : j.top_p,
+      repeatPenalty: j.repeatPenalty !== undefined ? j.repeatPenalty : j.repeat_penalty,
+      presencePenalty: j.presencePenalty !== undefined ? j.presencePenalty : j.presence_penalty,
+      maxTokens: j.maxTokens !== undefined ? j.maxTokens : j.max_tokens,
+      hostApi: String(j.hostApi || "").trim(),
+      waitMs: j.waitMs,
+      autoStart: j.autoStart,
+      prefill: j.prefill,
     };
     _wc = { at: st.mtimeMs, cfg };
     return cfg;
@@ -518,6 +555,18 @@ function num(v, d, lo, hi) {
 /* 退化输出防护：① 掐掉「好的，以下是…：」类前言 ② 丢弃与上一句高度相似的复读句 */
 const PREAMBLE_RE = /^(?:好|好的|好呀|当然|当然可以|以下|下面|这是|我来|我可以)[^。！？\n]{0,40}[：:]\s*/;
 
+// 中文排版清洗：引号前后不留空格、标点前不留空格、连续空行压成一行。
+// 小模型（Qwen 系）中文输出几乎必然带「「嗯……」 他说」这种英文式空格，不洗就是肉眼可见的糙。
+function polish(t) {
+  let s = String(t || "");
+  s = s.replace(/[「“"]\s+/g, (m) => m[0]);
+  s = s.replace(/\s+([」”"])/g, "$1");
+  s = s.replace(/\s+([，。！？、；：…])/g, "$1");
+  s = s.replace(/[ \t]{2,}/g, " ");
+  s = s.replace(/\n{3,}/g, "\n\n");
+  return s;
+}
+
 function stripPreamble(t) {
   let s = String(t || "").replace(/^\uFEFF/, "").replace(/^[\s\n]+/, "");
   for (let i = 0; i < 3; i++) {
@@ -570,7 +619,7 @@ function makeTidy() {
       if (!sent.trim()) continue;
       if (last && similarSentence(sent, last)) continue;
       last = sent;
-      outText += sent;
+      outText += polish(sent);
     }
     if (flush) {
       let rest = buf;
@@ -579,7 +628,7 @@ function makeTidy() {
         rest = stripPreamble(rest);
         first = false;
       }
-      if (rest.trim() && !(last && similarSentence(rest, last))) outText += rest;
+      if (rest.trim() && !(last && similarSentence(rest, last))) outText += polish(rest);
     }
     return outText;
   };
@@ -590,7 +639,102 @@ function tidyText(t) {
   return push(String(t || ""), true);
 }
 
-function forwardWriter(kind, body, res, w, fallback) {
+// 写作后端没在跑时，敲一下主程序（默认 7799）的 /api/writer，让它把 llama-server 拉起来。
+// 返回 true 表示主程序在线（值得等写手就绪），false 表示主程序没开 —— 那就别等，直接回落上游。
+function nudgeHost(hostApi) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      resolve(v);
+    };
+    try {
+      const base = new URL(hostApi || "http://127.0.0.1:7799");
+      const payload = Buffer.from(JSON.stringify({ action: "start", wait: false }), "utf8");
+      const r = http.request(
+        {
+          host: base.hostname,
+          port: base.port || 80,
+          path: "/api/writer",
+          method: "POST",
+          timeout: 2000,
+          headers: { "content-type": "application/json", "content-length": payload.length },
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => {
+            // 主程序会直接告诉我们「没装写手/没放模型」：这种情况立刻回落，
+            // 不要傻等 waitWriter 的 60s（用户机器上根本没装模型时最明显）。
+            try {
+              const obj = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+              if (obj && obj.ok === false && (obj.need || obj.error)) {
+                log(`host api says writer unavailable: ${obj.need || obj.error}`);
+                finish(false);
+                return;
+              }
+            } catch {}
+            finish(true);
+          });
+        }
+      );
+      // 兼容旧版主程序：它的 /api/writer 是「同步等写手就绪」才回包的（最长 120s），
+      // 所以 TCP 连上但 900ms 内没响应体时，也认定主程序在跑（只是慢）。
+      let tcpTimer = null;
+      r.on("socket", (s) => {
+        const arm = () => {
+          tcpTimer = setTimeout(() => finish(true), 900);
+          if (tcpTimer.unref) tcpTimer.unref();
+        };
+        if (s.connecting) s.once("connect", arm);
+        else arm();
+      });
+      r.on("error", () => {
+        if (tcpTimer) clearTimeout(tcpTimer);
+        finish(false);
+      });
+      r.on("timeout", () => {
+        if (tcpTimer) clearTimeout(tcpTimer);
+        try {
+          r.destroy();
+        } catch {}
+        finish(false);
+      });
+      r.end(payload);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+// 轮询本地写手是否就绪（首次加载 7B 需要几秒到几十秒）。
+function waitWriter(ms, w) {
+  const base = new URL(writerUrl(w));
+  return new Promise((resolve) => {
+    const deadline = Date.now() + (ms || 60000);
+    const tick = () => {
+      const r = http.request(
+        { host: base.hostname, port: base.port || 80, path: "/v1/models", method: "GET", timeout: 1500 },
+        (res) => {
+          res.resume();
+          if (res.statusCode === 200) return resolve(true);
+          next();
+        }
+      );
+      r.on("error", next);
+      r.on("timeout", () => { try { r.destroy(); } catch {} next(); });
+      r.end();
+    };
+    const next = () => {
+      if (Date.now() > deadline) return resolve(false);
+      setTimeout(tick, 1500);
+    };
+    tick();
+  });
+}
+
+function forwardWriter(kind, body, res, w, fallback, tried) {
   const chat = chatBodyFrom(kind, body, w);
   const target = writerUrl(w);
   const payload = Buffer.from(JSON.stringify(chat), "utf8");
@@ -768,7 +912,38 @@ function forwardWriter(kind, body, res, w, fallback) {
 
   upReq.on("error", (err) => {
     log(`writer connect error ${target.href}: ${err && err.message}`);
+    const code = (err && err.code) || "";
+    const down = code === "ECONNREFUSED" || code === "ECONNRESET" || code === "ETIMEDOUT" || code === "EPIPE";
+    // 写手没跑起来是最常见的情况：先让主程序拉起它，等就绪后自动重试一次，
+    // 用户不必先回软件里点按钮再回来重发 —— 否则第一句成人向请求必然吃到上游拒答。
+    if (down && !tried && w && w.autoStart !== false) {
+      log("writer down -> nudge host to start writer");
+      nudgeHost(w.hostApi).then((hostOk) => {
+        if (!hostOk) {
+          // 主程序没在跑（比如用户直接 node server.mjs 起的网关）：别让请求干等一分钟
+          log("host api not reachable -> fallback now");
+          giveUp(`写作后端没起来（${target.origin}），主程序未运行无法自动启动`);
+          return;
+        }
+        waitWriter(Math.min(120000, Number(w.waitMs) || 60000), w).then((ok) => {
+          if (ok) {
+            log("writer ready -> retry once");
+            forwardWriter(kind, body, res, w, fallback, true);
+          } else {
+            giveUp(`写作后端没起来（${target.origin}），已尝试自动启动`);
+          }
+        });
+      });
+      return;
+    }
     giveUp(`写作后端连不上（${target.origin}）：${String(err && err.message)}`);
+  });
+  // 客户端提前断开（浏览器取消、Codex 超时重试）：本地 CPU 推理一次要 60–150s，
+  // 不掐掉上游就会白算一整段。res 的 close 在正常结束时也会触发，此时 upReq 早已完成，destroy 无副作用。
+  res.on("close", () => {
+    try {
+      upReq.destroy();
+    } catch {}
   });
   upReq.write(payload);
   upReq.end();
@@ -776,7 +951,7 @@ function forwardWriter(kind, body, res, w, fallback) {
 
 /* ---------------------------- 转发 ---------------------------- */
 
-function forward(req, body, res, { retried = false, overrideUpstream = "", overrideKey = "" } = {}) {
+function forward(req, body, res, { retried = false, retried429 = false, overrideUpstream = "", overrideKey = "" } = {}) {
   const headers = {};
   for (const [k, v] of Object.entries(req.headers)) {
     if (!HOP.has(k.toLowerCase())) headers[k] = v;
@@ -798,6 +973,23 @@ function forward(req, body, res, { retried = false, overrideUpstream = "", overr
     },
     (upRes) => {
       const code = upRes.statusCode || 502;
+      // 429：上游限流（xcmapi 常见）。等 Retry-After（缺省 6s，夹 2–20s）再重试一次，
+      // 否则用户看到的就是「卡两分钟然后失败」——比限流本身更糟。
+      if (code === 429 && !retried429) {
+        upRes.resume();
+        const ra = Number(upRes.headers["retry-after"]) || 0;
+        const wait = Math.min(20, Math.max(2, ra || 6)) * 1000;
+        log(`upstream 429 on ${target.pathname} -> retry in ${wait / 1000}s`);
+        setTimeout(() => {
+          if (res.writableEnded || res.destroyed) return;
+          try {
+            forward(req, body, res, { retried, retried429: true, overrideUpstream, overrideKey });
+          } catch (e) {
+            jsonOut(res, 502, { type: "error", error: { type: "proxy_error", message: String(e && e.message ? e.message : e) } });
+          }
+        }, wait);
+        return;
+      }
       // 401/403 且这次没用配置里的 key：丢掉响应，用配置 key 重试一次
       if ((code === 401 || code === 403) && !retried && API_KEY && headers["authorization"] !== `Bearer ${API_KEY}`) {
         upRes.resume();
@@ -807,7 +999,7 @@ function forward(req, body, res, { retried = false, overrideUpstream = "", overr
         const r2 = Object.create(req);
         r2.headers = retryHeaders;
         if (body && body.length) r2.headers["content-length"] = String(body.length);
-        return forward(r2, body, res, { retried: true, overrideUpstream, overrideKey });
+        return forward(r2, body, res, { retried: true, retried429, overrideUpstream, overrideKey });
       }
       const outHeaders = {};
       for (const [k, v] of Object.entries(upRes.headers)) {
@@ -842,9 +1034,14 @@ const kindOf = (u) => (KIND.find(([re]) => re.test(u)) || [])[1] || null;
 const COUNT = /count_tokens/i;
 
 function jsonOut(res, code, obj) {
+  // 客户端可能早就断开（浏览器取消 / Codex 超时重试）：writeHead 会抛 ERR_STREAM_DESTROYED，
+  // 不兜住的话整个网关会被带走。这里丢响应即可，gateway.log 里已经有对应记录。
+  if (!res || res.writableEnded || res.destroyed) return;
   const s = JSON.stringify(obj);
-  res.writeHead(code, { "content-type": "application/json", "content-length": Buffer.byteLength(s) });
-  res.end(s);
+  try {
+    res.writeHead(code, { "content-type": "application/json", "content-length": Buffer.byteLength(s) });
+    res.end(s);
+  } catch {}
 }
 
 // 自身代码指纹：主程序用它判断「跑着的是不是升级前的旧网关」

@@ -412,6 +412,28 @@ function renderWriter(d) {
     setWriterBtn("重新检测");
   }
   $("#writer-path").textContent = h ? `基址 ${h.base}${w.exe ? " · " + w.exe : ""}` : w.exe || "";
+
+  // 一键安装：运行时 25 MB + 模型 4.46 GB，进度直接显示在卡片里
+  const ins = w.install || {};
+  const installing = ins.phase === "running";
+  const bar = $("#writer-bar");
+  const fill = $("#writer-bar-fill");
+  const ib = $("#btn-writer-install");
+  if (bar) bar.hidden = !installing && ins.phase !== "done";
+  if (fill) fill.style.width = Math.max(2, Math.min(100, Number(ins.pct) || 0)) + "%";
+  if (ib) {
+    ib.hidden = installing || !!(h && w.exe && w.model);
+    ib.disabled = installing;
+  }
+  if (installing) {
+    $("#writer-title").textContent = "正在安装本地写手…";
+    $("#writer-sub").textContent = `${ins.step || ""}${ins.pct ? " · " + ins.pct + "%" : ""}${
+      ins.totalMb ? ` · ${ins.gotMb || 0}/${ins.totalMb} MB` : ""
+    }`;
+    setWriterBtn("安装中…");
+  } else if (ins.phase === "error") {
+    $("#writer-sub").textContent = `上次安装失败：${ins.error || "未知原因"}（点「一键安装写手」重试，已下载的部分会续传）`;
+  }
 }
 
 let writerBusy = false;
@@ -446,7 +468,57 @@ async function loadWriter() {
     const r = await api("/api/writer");
     if (state.data) state.data.writer = r;
     renderWriter(state.data);
+    if (r && r.install && r.install.phase === "running") pollWriterInstall();
   } catch {}
+}
+
+/* 一键安装写手：下载 llama.cpp 运行时 + abliterated GGUF，进度靠轮询 /api/writer */
+let installBusy = false;
+let installTimer = null;
+
+function pollWriterInstall() {
+  if (installTimer) return;
+  installTimer = setInterval(async () => {
+    try {
+      const r = await api("/api/writer");
+      if (state.data) state.data.writer = r;
+      renderWriter(state.data);
+      const ph = (r.install && r.install.phase) || "";
+      if (ph === "done" || ph === "error") {
+        clearInterval(installTimer);
+        installTimer = null;
+        if (ph === "done") {
+          toast("本地写手装好了，成人向请求会自动走它", "ok");
+          refresh();
+        } else {
+          toast(`安装失败：${(r.install && r.install.error) || "未知原因"}`, "err");
+        }
+      }
+    } catch {}
+  }, 2000);
+}
+
+async function installWriterModel() {
+  if (installBusy) return;
+  installBusy = true;
+  const ib = $("#btn-writer-install");
+  if (ib) ib.disabled = true;
+  try {
+    const r = await api("/api/writer", { action: "install" });
+    if (r && r.ok) {
+      toast("开始下载运行时与模型，进度显示在这张卡片上", "ok");
+      if (state.data) state.data.writer = r;
+      renderWriter(state.data);
+      pollWriterInstall();
+    } else {
+      toast((r && r.error) || "安装没能启动", "err");
+    }
+  } catch (e) {
+    toast(`安装失败：${e.message}`, "err");
+  } finally {
+    installBusy = false;
+    if (ib) ib.disabled = false;
+  }
 }
 
 /* ---------------- 一键安装 ---------------- */
@@ -874,6 +946,8 @@ function bind() {
   $("#btn-dev-install").addEventListener("click", () => startInstall());
   const wb = $("#btn-writer-start");
   if (wb) wb.addEventListener("click", () => startWriter(true));
+  const wi = $("#btn-writer-install");
+  if (wi) wi.addEventListener("click", () => installWriterModel());
   $("#btn-log-toggle").addEventListener("click", () => {
     const wrap = $("#install-log");
     const closed = wrap.dataset.closed === "1";

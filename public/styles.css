@@ -650,6 +650,27 @@ h1 { margin: 0; font-size: clamp(52px, 6.4vw, 82px); line-height: 1.02; letter-s
   font-size: 11px; color: var(--text-4, #9a9aa1); word-break: break-all;
 }
 .writer-path:empty { display: none; }
+
+/* 安装进度条：细、圆角、带流动高光，和卡片里其它状态条一致 */
+.writer-bar {
+  position: relative; height: 5px; border-radius: 999px; overflow: hidden;
+  background: color-mix(in srgb, var(--text-1, #1d1d1f) 8%, transparent);
+}
+.writer-bar[hidden] { display: none; }
+.writer-bar > i {
+  display: block; height: 100%; width: 2%; border-radius: 999px;
+  background: linear-gradient(90deg, #0a84ff, #5e5ce6);
+  transition: width .45s cubic-bezier(.4, 0, .2, 1);
+}
+.writer-bar > i::after {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .55), transparent);
+  transform: translateX(-100%);
+  animation: writer-shine 1.9s ease-in-out infinite;
+}
+@keyframes writer-shine { to { transform: translateX(100%); } }
+
 @media (prefers-reduced-motion: reduce) {
   .writer-dot.on, .writer-dot.idle { animation: none; }
+  .writer-bar > i::after { animation: none; }
 }

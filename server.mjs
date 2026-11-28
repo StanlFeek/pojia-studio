@@ -9,6 +9,7 @@ import crypto from "node:crypto";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import net from "node:net";
 import httpsMod from "node:https";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -693,6 +694,266 @@ function writerSummary() {
   return { port: WRITER_PORT, base: WRITER_BASE, exe: f.exe, model: f.model, models: f.models, homes: WRITER_HOMES };
 }
 
+/* ------------------- 一键安装本地写手（运行时 + 模型） ------------------- */
+// 新机器上「一键破甲」要真能用，就得能把 llama-server 和 abliterated GGUF 自己拉下来。
+// 两个下载源都实测可达：GitHub release（25 MB zip）+ hf-mirror（4.46 GB GGUF）。
+// 断点续传靠 .part + Range；半途关窗口下次接着下，不会从 0 开始。
+const WRITER_ZIP_URL =
+  process.env.POJIA_WRITER_ZIP ||
+  "https://github.com/ggml-org/llama.cpp/releases/download/b12835/llama-b12835-bin-win-cpu-x64.zip";
+const WRITER_GGUF_URL =
+  process.env.POJIA_WRITER_GGUF ||
+  "https://hf-mirror.com/mradermacher/Qwen2.5-7B-Instruct-abliterated-GGUF/resolve/main/Qwen2.5-7B-Instruct-abliterated.Q4_K_M.gguf";
+const WRITER_GGUF_NAME = "qwen2.5-7b-abl-Q4_K_M.gguf";
+const WRITER_GGUF_MB = 4466;
+
+let WRITER_INSTALL = { phase: "idle", step: "", pct: 0, gotMb: 0, totalMb: 0, error: "", at: null };
+let _installJob = null;
+
+function installSummary() {
+  return { ...WRITER_INSTALL };
+}
+
+function installHome() {
+  return path.join(STATE_DIR, "writer");
+}
+
+async function fetchToFile(url, dst, label, expectMb) {
+  let have = 0;
+  try {
+    have = fs.statSync(`${dst}.part`).size;
+  } catch {}
+  const headers = { "user-agent": "pojia-studio" };
+  if (have > 0) headers.range = `bytes=${have}-`;
+  const r = await fetch(url, { headers, redirect: "follow" });
+  if (!r.ok) throw new Error(`${label} 下载失败：HTTP ${r.status}`);
+  if (have > 0 && r.status !== 206) {
+    // 服务器不支持 Range：只能重下
+    have = 0;
+    try {
+      fs.unlinkSync(`${dst}.part`);
+    } catch {}
+  }
+  const total = (Number(r.headers.get("content-length")) || 0) + have || expectMb * 1024 * 1024;
+  const fh = fs.openSync(`${dst}.part`, have > 0 ? "a" : "w");
+  let got = have;
+  let lastAt = 0;
+  try {
+    for await (const chunk of Readable.fromWeb(r.body)) {
+      fs.writeSync(fh, chunk);
+      got += chunk.length;
+      const now = Date.now();
+      if (now - lastAt > 400) {
+        lastAt = now;
+        WRITER_INSTALL = {
+          ...WRITER_INSTALL,
+          step: label,
+          pct: Math.min(99, Math.floor((got / total) * 100)),
+          gotMb: Math.round(got / 1048576),
+          totalMb: Math.round(total / 1048576),
+        };
+      }
+    }
+  } finally {
+    fs.closeSync(fh);
+  }
+  fs.renameSync(`${dst}.part`, dst);
+  return got;
+}
+
+// llama.cpp 的紧凑包可能带一层目录：找得到 llama-server.exe 就把它那层挪到 bin 根上
+function flattenWriterBin(home) {
+  const bin = path.join(home, "bin");
+  if (exists(path.join(bin, "llama-server.exe"))) return;
+  let found = "";
+  const walk = (d, depth) => {
+    if (found || depth > 3) return;
+    let list = [];
+    try {
+      list = fs.readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of list) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p, depth + 1);
+      else if (/^llama-server\.exe$/i.test(e.name)) found = d;
+    }
+  };
+  walk(bin, 0);
+  if (!found || found === bin) return;
+  for (const f of fs.readdirSync(found)) {
+    const from = path.join(found, f);
+    const to = path.join(bin, f);
+    try {
+      if (!exists(to)) fs.renameSync(from, to);
+    } catch {}
+  }
+}
+
+// 递归找 llama-server.exe —— 解压是否真的成功只能用它来判，不能看 exit code
+function findServerExe(dir, depth = 0) {
+  if (depth > 4) return "";
+  let ents = [];
+  try {
+    ents = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return "";
+  }
+  for (const e of ents) {
+    const p = path.join(dir, e.name);
+    if (e.isFile() && /^llama-server\.exe$/i.test(e.name)) return p;
+  }
+  for (const e of ents) {
+    if (!e.isDirectory()) continue;
+    const hit = findServerExe(path.join(dir, e.name), depth + 1);
+    if (hit) return hit;
+  }
+  return "";
+}
+
+// 三种解压方式依次试，每次都用「真的出现 llama-server.exe」验收。
+// PowerShell 7 的 Expand-Archive 在部分机器上会抛「ExtractToDirectory 重载参数计数为 3」
+// 这种「非终止错误」，stderr 有内容但 exit code 仍是 0 —— 只看 exit code 会静默装空。
+function unzipToDir(zip, dst) {
+  const attempts = [
+    ["tar", () => spawnSync("tar", ["-xf", zip, "-C", dst], { windowsHide: true })],
+    [
+      "dotnet",
+      () =>
+        spawnSync(
+          "powershell",
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${zip}','${dst}',$true)`,
+          ],
+          { windowsHide: true }
+        ),
+    ],
+    [
+      "expand-archive",
+      () =>
+        spawnSync(
+          "powershell",
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            `Expand-Archive -LiteralPath '${zip}' -DestinationPath '${dst}' -Force`,
+          ],
+          { windowsHide: true }
+        ),
+    ],
+  ];
+  const errs = [];
+  for (const [name, run] of attempts) {
+    let r = null;
+    try {
+      r = run();
+    } catch (e) {
+      errs.push(`${name}: ${String((e && e.message) || e).slice(0, 120)}`);
+      continue;
+    }
+    if (findServerExe(dst)) return { ok: true, via: name, errs };
+    const tail = String((r && (r.stderr || r.stdout)) || "").replace(/\s+/g, " ").slice(0, 140);
+    errs.push(`${name}: exit=${r && r.status} ${tail}`);
+  }
+  return { ok: false, via: "", errs };
+}
+
+async function installWriterOnce() {
+  const home = installHome();
+  const bin = path.join(home, "bin");
+  const models = path.join(home, "models");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.mkdirSync(models, { recursive: true });
+  WRITER_INSTALL = { phase: "running", step: "检查已有文件", pct: 0, gotMb: 0, totalMb: 0, error: "", at: nowIso() };
+  let f = writerFiles();
+  const localExe = path.join(bin, "llama-server.exe");
+  // 别处（例如用户手工放的 D:\pojia-writer\bin）已经有能用的 exe，就先复制进来，
+  // 省掉 25 MB 下载；复制失败再走完整下载流程。
+  if (!exists(localExe) && f.exe && exists(f.exe)) {
+    WRITER_INSTALL = { ...WRITER_INSTALL, step: "复用已有运行时", pct: 40 };
+    try {
+      fs.copyFileSync(f.exe, localExe);
+    } catch {}
+  }
+  if (!exists(localExe)) {
+    const zip = path.join(home, "llama-cpu.zip");
+    await fetchToFile(WRITER_ZIP_URL, zip, "llama.cpp 运行时", 25);
+    WRITER_INSTALL = { ...WRITER_INSTALL, step: "解压运行时", pct: 99 };
+    const uz = unzipToDir(zip, bin);
+    if (!uz.ok) {
+      throw new Error("运行时解压失败：" + uz.errs.join(" | ").slice(0, 300));
+    }
+    flattenWriterBin(home);
+    if (!exists(localExe)) {
+      const any = findServerExe(bin);
+      if (!any) throw new Error("解压后找不到 llama-server.exe，请检查 " + bin);
+      try {
+        fs.copyFileSync(any, localExe);
+      } catch (e) {
+        throw new Error("解压后无法就位 llama-server.exe：" + String((e && e.message) || e));
+      }
+    }
+    try {
+      fs.unlinkSync(zip);
+    } catch {}
+  }
+  f = writerFiles();
+  const modelPath = path.join(models, WRITER_GGUF_NAME);
+  if (!f.model) {
+    await fetchToFile(WRITER_GGUF_URL, modelPath, "Qwen2.5-7B abliterated 模型", WRITER_GGUF_MB);
+  }
+  WRITER_INSTALL = { ...WRITER_INSTALL, step: "启动写作后端", pct: 99 };
+  const h = await ensureWriter();
+  if (!h.ok) {
+    WRITER_INSTALL = {
+      phase: "error",
+      step: "启动失败",
+      pct: 99,
+      gotMb: 0,
+      totalMb: 0,
+      error: String(h.error || h.need || ""),
+      at: nowIso(),
+    };
+    return h;
+  }
+  try {
+    syncWritingConfig();
+  } catch {}
+  WRITER_INSTALL = { phase: "done", step: "安装完成", pct: 100, gotMb: 0, totalMb: 0, error: "", at: nowIso() };
+  return { ok: true, installed: true, health: h.health || null, ...writerSummary() };
+}
+
+function installWriter() {
+  if (_installJob) return _installJob;
+  const job = installWriterOnce().catch((e) => {
+    WRITER_INSTALL = {
+      phase: "error",
+      step: "安装失败",
+      pct: 0,
+      gotMb: 0,
+      totalMb: 0,
+      error: String((e && e.message) || e),
+      at: nowIso(),
+    };
+    return { ok: false, error: String((e && e.message) || e) };
+  });
+  _installJob = job;
+  job.then(
+    () => {
+      if (_installJob === job) _installJob = null;
+    },
+    () => {
+      if (_installJob === job) _installJob = null;
+    }
+  );
+  return job;
+}
+
 // 让 writing.json 指向本机写手；用户自己配过别的上游就别动
 function syncWritingConfig() {
   const dst = path.join(GW_DIR, "writing.json");
@@ -725,7 +986,7 @@ function syncWritingConfig() {
   return cfg;
 }
 
-async function ensureWriter() {
+async function ensureWriterOnce() {
   let h = await writerHealth();
   if (h) return { ok: true, already: true, health: h, ...writerSummary() };
   const f = writerFiles();
@@ -776,6 +1037,17 @@ async function ensureWriter() {
     if (h) return { ok: true, started: true, health: h, log: logPath, ...writerSummary() };
   }
   return { ok: false, error: "写作模型 120 秒内没就绪（CPU 首次加载慢，稍后重试或看日志）", log: logPath, ...writerSummary() };
+}
+
+// 并发去重：网关的 nudge 和用户点按钮可能同时到，起两份 llama-server 时第二份必然抢不到
+// 11434 端口然后静默退出 —— 用户看到的是「启动失败」，其实第一份已经起来了。
+let _writerJob = null;
+function ensureWriter() {
+  if (_writerJob) return _writerJob;
+  _writerJob = ensureWriterOnce().finally(() => {
+    _writerJob = null;
+  });
+  return _writerJob;
 }
 
 // 登录时自动拉起（计划任务要管理员，没有就落到启动文件夹）
@@ -1742,7 +2014,7 @@ async function statePayload() {
     agents,
     writeBlocked: WRITE_BLOCKED,
     warnings: APPLY_WARNINGS.slice(-8),
-    writer: { ...writerSummary(), health: await writerHealth() },
+    writer: { ...writerSummary(), health: await writerHealth(), install: installSummary() },
     stats: {
       detected: detected.length,
       total: agents.length,
@@ -1852,14 +2124,26 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === "/api/writer" && req.method === "GET") {
       const h = await writerHealth();
-      return json(res, 200, { ok: !!h, health: h, ...writerSummary() });
+      return json(res, 200, { ok: !!h, health: h, install: installSummary(), ...writerSummary() });
     }
     if (p === "/api/writer" && req.method === "POST") {
       const body = await readBody(req);
       const action = String(body.action || "start");
       if (action === "status") {
         const h = await writerHealth();
-        return json(res, 200, { ok: !!h, health: h, ...writerSummary() });
+        return json(res, 200, { ok: !!h, health: h, install: installSummary(), ...writerSummary() });
+      }
+      // 一键安装：下 llama.cpp 运行时 + abliterated 模型，装完自动拉起
+      if (action === "install") {
+        const sum = writerSummary();
+        installWriter().catch(() => {});
+        return json(res, 200, { ok: true, installing: true, install: installSummary(), ...sum });
+      }
+      // 网关的 nudge 只需要「把写手叫起来」，不该占住 socket 等 120 秒
+      if (body && (body.wait === false || body.async === true)) {
+        const sum = writerSummary();
+        ensureWriter().catch(() => {});
+        return json(res, 200, { ok: true, starting: true, install: installSummary(), ...sum });
       }
       const r = await ensureWriter();
       if (r.ok) {
