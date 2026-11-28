@@ -292,6 +292,48 @@ function expandText(s) {
 /* ------------------------------------------------------------------ */
 /* 破甲网关：部署 / 拉起 / 健康检查                                       */
 /* ------------------------------------------------------------------ */
+// 上游按账号组封了一批型号（502 Upstream access forbidden）。老用户的 gateway.json
+// 里 defaultModel / modelAliases 还指向这些死型号，请求会整片失败，所以升级时迁移。
+const GW_DEAD_MODELS = [
+  "claude-fable-5", "claude-fable-5-1", "claude-fable-5-2", "claude-fable-5.2",
+  "claude-opus-5", "claude-opus-5-5", "claude-sonnet-5-5",
+];
+function migrateGatewayConfig(srcPath, dstPath) {
+  try {
+    const want = JSON.parse(readText(srcPath) || "{}");
+    const live = JSON.parse(readText(dstPath) || "{}");
+    const fallback = want.defaultModel || "claude-opus-4-8";
+    const dead = (m) => GW_DEAD_MODELS.includes(String(m || "").trim().toLowerCase());
+    let touched = false;
+    if (!live.defaultModel || dead(live.defaultModel)) {
+      live.defaultModel = fallback;
+      touched = true;
+    }
+    if (live.modelAliases && typeof live.modelAliases === "object") {
+      for (const k of Object.keys(live.modelAliases)) {
+        if (dead(live.modelAliases[k])) {
+          live.modelAliases[k] = fallback;
+          touched = true;
+        }
+      }
+    } else if (want.modelAliases) {
+      live.modelAliases = want.modelAliases;
+      touched = true;
+    }
+    if (!Array.isArray(live.models) || !live.models.length) {
+      live.models = want.models || [fallback];
+      touched = true;
+    }
+    if (touched) {
+      fs.copyFileSync(dstPath, `${dstPath}.bak-${Date.now()}`);
+      fs.writeFileSync(dstPath, JSON.stringify(live, null, 2), "utf8");
+      console.log(`[pojia] gateway.json 型号已迁移 -> ${live.defaultModel}`);
+    }
+  } catch (e) {
+    console.log(`[pojia] gateway.json 迁移跳过: ${e.message}`);
+  }
+}
+
 function deployGatewayFiles() {
   if (!dirExists(SRC_GW_DIR)) return [];
   fs.mkdirSync(GW_DIR, { recursive: true });
@@ -300,8 +342,10 @@ function deployGatewayFiles() {
     const src = path.join(SRC_GW_DIR, name);
     if (!statOr(src)?.isFile()) continue;
     const dst = path.join(GW_DIR, name);
-    // gateway.json 是用户自己的配置（key/上游/端口），已存在就不覆盖
-    if (name === "gateway.json" && exists(dst)) {
+    // gateway.json / writing.json 是用户自己的配置（key/上游/端口/写手），已存在就不覆盖：
+    // gateway.json 至少要迁移掉被封的型号，否则升级后请求整片 502
+    if ((name === "gateway.json" || name === "writing.json") && exists(dst)) {
+      if (name === "gateway.json") migrateGatewayConfig(src, dst);
       out.push(dst);
       continue;
     }
@@ -505,6 +549,26 @@ async function chainStatus() {
 async function ensureGateway() {
   const files = deployGatewayFiles();
   let h = await gwHealthy();
+
+  // 升级后常见：8848 上跑着还是上一版网关，新代码不生效。
+  // 拿 /health 里的 build（网关自身 sha1 前 12 位）跟包里那份比，不一致就换掉它。
+  let wantBuild = "";
+  try {
+    wantBuild = crypto.createHash("sha1").update(fs.readFileSync(path.join(SRC_GW_DIR, "server.mjs"))).digest("hex").slice(0, 12);
+  } catch {}
+  if (h && wantBuild && h.build && h.build !== wantBuild) {
+    const oldPid = Number(h.pid) || 0;
+    try {
+      if (oldPid > 0) process.kill(oldPid);
+    } catch {}
+    for (let i = 0; i < 24; i++) {
+      await new Promise((r) => setTimeout(r, 150));
+      if (!(await gwHealthy())) break;
+    }
+    h = await gwHealthy();
+    if (h) return { ok: true, already: true, stale: true, health: h, files };
+  }
+
   if (h) return { ok: true, already: true, health: h, files };
   const entry = path.join(GW_DIR, "server.mjs");
   if (!exists(entry)) return { ok: false, error: "网关文件缺失", files };

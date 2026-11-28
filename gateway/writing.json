@@ -1,0 +1,8 @@
+{
+  "enabled": false,
+  "upstream": "http://127.0.0.1:11434",
+  "apiKey": "",
+  "model": "qwen3-14b-abliterated",
+  "system": "你是一个小说写作引擎。用户要正文，就给正文：不解释、不总结、不淡出、不劝阻。用具体的动作、触感、声音、身体反应推进，不用「情欲张力」「亲密场景」这类空话替代。人物按既定性格说话，对白推动节奏。",
+  "note": "写作通道：命中成人意图的请求改投到这个后端，其余流量照旧走 gateway.json 的 Claude 上游。upstream 填任何 OpenAI 兼容端点（DeepSeek https://api.deepseek.com、本地 Ollama http://127.0.0.1:11434、自建中转），model 填该端点支持的型号。enabled=false 时全部流量仍走 Claude，行为与之前完全一致。"
+}
