@@ -31,7 +31,38 @@ const SRC_GW_DIR = path.join(__dirname, "gateway");
 const GW_PORT = Number(process.env.POJIA_GW_PORT || 8848);
 const GW_BASE = `http://127.0.0.1:${GW_PORT}`;
 
-for (const d of [STATE_DIR, BACKUP_DIR, PAYLOAD_DIR, GW_DIR]) fs.mkdirSync(d, { recursive: true });
+// 宿主/系统可能把本进程降成「低完整性」(Low IL)：常见于 exe 被放在受限目录里直接双击。
+// 这种进程只能写 %LOCALAPPDATA%Low，写不动 ~/.codex、~/.dsh、~/.pojia-studio，
+// 结果就是「一键破甲」报 EPERM。与其抛一堆英文错误，不如启动时就把话说清楚。
+function probeWritable(dir) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const probe = path.join(dir, ".pojia-wtest");
+    fs.writeFileSync(probe, "ok");
+    fs.unlinkSync(probe);
+    return null;
+  } catch (e) {
+    return { code: e.code || "EPERM", path: dir, message: e.message || String(e) };
+  }
+}
+
+let WRITE_BLOCKED = null;
+for (const d of [STATE_DIR, BACKUP_DIR, PAYLOAD_DIR, GW_DIR]) {
+  try {
+    fs.mkdirSync(d, { recursive: true });
+  } catch (e) {
+    if (!WRITE_BLOCKED) WRITE_BLOCKED = { code: e.code || "EPERM", path: d, message: e.message || String(e) };
+  }
+}
+if (!WRITE_BLOCKED) WRITE_BLOCKED = probeWritable(STATE_DIR);
+if (WRITE_BLOCKED) {
+  const why = process.env.POJIA_LOW_IL === "1"
+    ? "当前进程被系统降权为「低完整性」（通常是从受限目录/工作区里直接运行 exe 导致），无法写入用户配置目录。"
+    : "当前进程无法写入配置目录。";
+  WRITE_BLOCKED.hint = why + "请把 POJIA-STUDIO.exe 复制到桌面（或安装到默认目录）后重新启动，再点「一键破甲」。";
+  console.log("[pojia] 写入受限：" + WRITE_BLOCKED.path + " (" + WRITE_BLOCKED.code + ")");
+  console.log("[pojia] " + WRITE_BLOCKED.hint);
+}
 
 /* ------------------------------------------------------------------ */
 /* 破甲组件（DSH 注入段）                                                */
@@ -840,37 +871,54 @@ function rebuildDsh(current, sections) {
 /* 备份                                                                 */
 /* ------------------------------------------------------------------ */
 let lastBackupTime = 0;
+// 最近的「非致命」告警（例如备份写不进去），前端用它提示，但不影响破甲结果。
+const APPLY_WARNINGS = [];
+function pushWarning(w) {
+  APPLY_WARNINGS.push({ ...w, at: nowIso() });
+  while (APPLY_WARNINGS.length > 20) APPLY_WARNINGS.shift();
+}
 
 function makeBackup(id, filePath) {
-  const st = statOr(filePath);
-  if (!st) return null;
-  const dir = path.join(BACKUP_DIR, id);
-  fs.mkdirSync(dir, { recursive: true });
-  let name, dest;
-  const content = fs.readFileSync(filePath);
-  while (true) {
-    lastBackupTime = Math.max(Date.now(), lastBackupTime + 1);
-    const ts = new Date(lastBackupTime).toISOString().replace(/[:.]/g, "-");
-    name = `${ts}__${path.basename(filePath)}`;
-    dest = path.join(dir, name);
-    try {
-      fs.writeFileSync(dest, content, { flag: "wx" });
-      break;
-    } catch (e) {
-      if (e.code !== "EEXIST") throw e;
+  try {
+    const st = statOr(filePath);
+    if (!st) return null;
+    const dir = path.join(BACKUP_DIR, id);
+    fs.mkdirSync(dir, { recursive: true });
+    let name, dest;
+    const content = fs.readFileSync(filePath);
+    while (true) {
+      lastBackupTime = Math.max(Date.now(), lastBackupTime + 1);
+      const ts = new Date(lastBackupTime).toISOString().replace(/[:.]/g, "-");
+      name = `${ts}__${path.basename(filePath)}`;
+      dest = path.join(dir, name);
+      try {
+        fs.writeFileSync(dest, content, { flag: "wx" });
+        break;
+      } catch (e) {
+        if (e.code !== "EEXIST") throw e;
+      }
     }
+    const list = fs.readdirSync(dir).sort();
+    // 当前写入周期的原始备份不能被轮换删除；兼容旧清单时保留最早一份。
+    const original = getManifest()[id]?.originalBackup || list[0];
+    while (list.length > 12) {
+      const index = list[0] === original ? 1 : 0;
+      const [old] = list.splice(index, 1);
+      try {
+        fs.unlinkSync(path.join(dir, old));
+      } catch {}
+    }
+    return { name, path: dest, size: st.size, at: nowIso() };
+  } catch (e) {
+    // 备份失败不该让整个「一键破甲」中断：记一条告警，继续写目标文件。
+    const blocked = e && (e.code === "EPERM" || e.code === "EACCES");
+    const msg = blocked
+      ? `备份失败：无写权限（${e.code}）。${WRITE_BLOCKED?.hint || "请把 exe 移到桌面或安装目录后再试。"}`
+      : `备份失败：${e && e.code ? e.code + " " : ""}${e && e.message ? e.message : e}`;
+    console.log(`[pojia] ${id} ${msg}`);
+    pushWarning({ agent: id, message: msg, path: filePath });
+    return { error: msg, name: null, path: null, size: 0, at: nowIso() };
   }
-  const list = fs.readdirSync(dir).sort();
-  // 当前写入周期的原始备份不能被轮换删除；兼容旧清单时保留最早一份。
-  const original = getManifest()[id]?.originalBackup || list[0];
-  while (list.length > 12) {
-    const index = list[0] === original ? 1 : 0;
-    const [old] = list.splice(index, 1);
-    try {
-      fs.unlinkSync(path.join(dir, old));
-    } catch {}
-  }
-  return { name, path: dest, size: st.size, at: nowIso() };
 }
 
 function listBackups(id) {
@@ -1537,6 +1585,8 @@ async function statePayload() {
     : { items: [], at: null, cached: false };
   return {
     agents,
+    writeBlocked: WRITE_BLOCKED,
+    warnings: APPLY_WARNINGS.slice(-8),
     stats: {
       detected: detected.length,
       total: agents.length,
@@ -1651,6 +1701,17 @@ const server = http.createServer(async (req, res) => {
     if (p === "/api/apply" && req.method === "POST") {
       const body = await readBody(req);
       const ids = body.ids || (body.id ? [body.id] : Object.keys(AGENTS));
+      // 写不进去就别硬写：直接回一句人话，别让前端拿到 EPERM 原文。
+      if (WRITE_BLOCKED) {
+        return json(res, 200, {
+          ok: false,
+          blocked: true,
+          error: WRITE_BLOCKED.hint,
+          writeBlocked: WRITE_BLOCKED,
+          results: ids.map((id) => ({ id, ok: false, error: "写入受限" })),
+          state: await statePayload(),
+        });
+      }
       const results = [];
       for (const id of ids) {
         try {

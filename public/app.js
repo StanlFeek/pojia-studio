@@ -480,9 +480,31 @@ function renderUser(d) {
 }
 
 /* ---------------- 渲染 ---------------- */
+function renderWriteBanner(d) {
+  let el = $("#write-banner");
+  const wb = d && d.writeBlocked;
+  if (!wb) {
+    if (el) el.remove();
+    return;
+  }
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "write-banner";
+    el.className = "write-banner";
+    el.setAttribute("role", "alert");
+    document.body.appendChild(el);
+  }
+  el.innerHTML =
+    `<span class="wb-ic"><svg><use href="#i-bolt"/></svg></span>` +
+    `<div class="wb-txt"><b>当前目录不可写 · 破甲不会生效</b>` +
+    `<span>${esc(wb.hint || wb.message || "无法写入配置目录")}</span>` +
+    `<code>${esc(wb.path || "")}</code></div>`;
+}
+
 function render(d) {
   state.data = d;
   renderStats(d);
+  renderWriteBanner(d);
   renderAgents(d);
   renderUser(d);
   if (state.view === "sections") renderSections();
@@ -513,6 +535,10 @@ async function applyIds(ids, label) {
   try {
     const r = await api("/api/apply", { ids });
     render(r.state);
+    if (r.blocked) {
+      toast(r.error || "当前目录不可写，破甲未执行", "err");
+      return;
+    }
     const okCount = r.results.filter((x) => x.ok).length;
     const bad = r.results.filter((x) => !x.ok);
     if (okCount) toast(`${label}完成 · ${okCount} 个 agent`);

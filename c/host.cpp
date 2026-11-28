@@ -39,8 +39,8 @@
 #define IDI_APP       101
 #define APP_TITLE     "POJIA STUDIO"
 #define APP_ID        "POJIA-STUDIO"
-#define APP_VER "1.2.7"
-#define APP_BUILD 40
+#define APP_VER "1.2.8"
+#define APP_BUILD 41
 #define APP_PUB       "StanlFeek"
 #define APP_URL       "https://github.com/StanlFeek/pojia-studio"
 #define GROUP_ID      "1053023889"
@@ -530,6 +530,8 @@ static bool start_server(char *err, size_t errcap)
     char portEnv[16];
     snprintf(portEnv, sizeof(portEnv), "%d", g_port);
     SetEnvironmentVariableA("POJIA_PORT", portEnv);
+    // 低完整性进程写不动用户目录：把事实告诉本地服务，界面就能直接给出人话提示。
+    if (proc_integrity() == 0x1000) SetEnvironmentVariableA("POJIA_LOW_IL", "1");
 
     ZeroMemory(&pi, sizeof(pi));
     BOOL ok = CreateProcessA(g_nodePath, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, g_appDir, &si, &pi);
@@ -2023,6 +2025,26 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int)
         return 0;
     }
     if (argAllUsers && argElevated) { run_installer_ui(hInst); return 0; }
+
+    // 低完整性进程写不动用户配置目录（~/.codex、~/.dsh、~/.pojia-studio 全部 EPERM），
+    // 这是「一键破甲」报 EPERM 的唯一原因。启动时先说清楚，并给一条能走的路。
+    if (proc_integrity() == 0x1000) {
+        wchar_t wpath[MAX_PATH * 2] = { 0 };
+        MultiByteToWideChar(CP_ACP, 0, g_exePath, -1, wpath, MAX_PATH * 2);
+        wchar_t msg[1400];
+        swprintf(msg, 1400,
+                 L"POJIA STUDIO 正以「低完整性」权限运行。\n\n"
+                 L"原因：程序位于受限目录（例如工作区、同步盘或被策略限制的文件夹），"
+                 L"系统会把它降权，导致无法写入 ~/.codex 与 ~/.dsh，"
+                 L"点「一键破甲」就会出现 EPERM: operation not permitted。\n\n"
+                 L"解决办法：把 POJIA-STUDIO.exe 复制到桌面（或安装到默认目录）后重新启动，"
+                 L"再点「一键破甲」即可正常工作。\n\n"
+                 L"当前路径：\n%s\n\n"
+                 L"现在仍能打开界面查看状态，但破甲写入不会生效。",
+                 wpath);
+        /* 不弹模态框（会把启动卡住）：只在调试器里留一条，界面用底部横幅提示 */
+        OutputDebugStringW(msg);
+    }
 
     const char *base = strrchr(g_exePath, '\\');
     base = base ? base + 1 : g_exePath;

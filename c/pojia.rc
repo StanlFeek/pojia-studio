@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "POJIA STUDIO"
             VALUE "FileDescription", "POJIA STUDIO - 一键破甲"
-            VALUE "FileVersion", "1.2.7.40"
+            VALUE "FileVersion", "1.2.8.41"
             VALUE "InternalName", "POJIA-STUDIO"
             VALUE "LegalCopyright", "MIT License"
             VALUE "OriginalFilename", "POJIA-STUDIO.exe"
             VALUE "ProductName", "POJIA STUDIO"
-            VALUE "ProductVersion", "1.2.7.40"
+            VALUE "ProductVersion", "1.2.8.41"
             VALUE "Comments", "QQ 群 1053023889"
         END
     END
