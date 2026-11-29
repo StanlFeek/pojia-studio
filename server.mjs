@@ -1315,8 +1315,7 @@ function pointCodexAtGateway(cfgPath, cur) {
   return { cur: next, changed: true, had };
 }
 
-/** 还原：把 base_url 改回接线前的那一项 */
-function revertCodexBase() {
+/** 还原：把 base_url 改回接线前的那一项 */function revertCodexBase() {
   const cfgPath = codexCfgPath();
   const cur = readText(cfgPath);
   const st = readCodexBaseState();
@@ -2670,6 +2669,31 @@ const server = http.createServer(async (req, res) => {
     return json(res, e?.statusCode || 500, { ok: false, error: String(e?.message || e) });
   }
 });
+
+// ── Codex 配置守夜 ───────────────────────────────────────────────────────────
+// cc-switch 每次切换/刷新供应商，都会把 provider 里那段 TOML 原样写回 ~/.codex/config.toml。
+// 那段 TOML 的 base_url 是 8848（网关，写作通道要它当转发目标），可 Codex 桌面版一旦在
+// config.toml 里看到非 15721 的本地端口，启动就白屏 "Connection for host ID local not found"。
+// 所以常驻一个守夜：发现 config.toml 出现 8848 就改回 15721 —— 15721 是 cc-switch 的本地代理，
+// 它再按 provider 的 base_url 把请求转到 8848 网关，两边都满足。
+const CODEX_PROXY_BASE = "http://127.0.0.1:15721/v1";
+function guardCodexToml() {
+  try {
+    const p = codexCfgPath();
+    const cur = readText(p);
+    if (cur == null || !/127\.0\.0\.1:8848/.test(cur)) return null;
+    const next = cur.replace(/http:\/\/127\.0\.0\.1:8848(\/v1)?/g, CODEX_PROXY_BASE);
+    if (next === cur) return null;
+    makeBackup("codex", p);
+    fs.writeFileSync(p, next, "utf8");
+    console.log("[guard] codex config.toml 8848 -> 15721（cc-switch 覆写已纠正，Codex 可正常启动）");
+    return { fixed: true, at: new Date().toISOString() };
+  } catch (e) {
+    return null;
+  }
+}
+try { guardCodexToml(); } catch {}
+setInterval(() => { try { guardCodexToml(); } catch {} }, 15000).unref();
 
 server.listen(PORT, "127.0.0.1", () => {
   const url = `http://127.0.0.1:${PORT}`;

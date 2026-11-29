@@ -228,6 +228,9 @@ const PREFILL_TEXT =
 `;
 
 function lastUserText(body) {
+  // body 可能是 null：JSON.parse 失败（大请求被截断、客户端中途断开）时 original 就是 null，
+  // 之前这里直接 .input 会抛 TypeError 把整个请求打成「stream disconnected」。
+  if (!body || typeof body !== "object") return "";
   if (typeof body.input === "string") return body.input;
   const arr = Array.isArray(body.messages) ? body.messages : Array.isArray(body.input) ? body.input : null;
   if (!arr) return "";
@@ -2040,7 +2043,10 @@ const server = http.createServer(async (req, res) => {
     try {
       parsed = JSON.parse(body.toString("utf8"));
       if (parsed && typeof parsed === "object") original = JSON.parse(JSON.stringify(parsed));
-    } catch {}
+    } catch (e) {
+      // 解析失败就原样透传，但要留痕：以前静默 catch，导致「Codex 掉线」时日志里什么都看不到。
+      log(`parse fail[${kind}] ${before}B ${e && e.message ? e.message : e} -> pass-through`);
+    }
     if (parsed && typeof parsed === "object") {
       const out = injectBody(kind, parsed);
       const next = out.body;
