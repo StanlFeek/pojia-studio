@@ -752,12 +752,13 @@ function killLoops(t) {
   const s = String(t || "");
   // 阈值必须随篇幅放大：600 字的中篇里，同一个 16 字说辞隔 300 字出现两次属于正常行文，
   // 按「两次即截」去掐 3000 字长文，会把 3144 字的正文一刀砍到 600 字（实测过）。
-  // 长文用 24 字指纹 + 允许同一指纹出现 3 次，只有第 4 次才判死循环。
-  const LONG = s.length > 1600;
-  const K = LONG ? 24 : 16;
-  const WINDOW = LONG ? 900 : 600;
-  const NEED = LONG ? 4 : 2;
-  if (s.length < K * 3) return s;
+  // 三档：短文 16/500/2；中篇 20/700/3；长文 24/1000/4。中篇这档是 probe_killloops 用例 F
+  // 暴露出来的 —— 原来 600–1600 字走 16 字/2 次的短档，句式稍微对称的真实行文就被误砍。
+  const n = s.length;
+  const K = n > 1800 ? 24 : n > 700 ? 20 : 16;
+  const WINDOW = n > 1800 ? 1000 : n > 700 ? 700 : 500;
+  const NEED = n > 1800 ? 4 : n > 700 ? 3 : 2;
+  if (s.length < 40) return s;
   const seen = new Map(); // 指纹 -> 出现下标数组
   for (let i = 0; i + K <= s.length; i++) {
     const g = s.slice(i, i + K);
@@ -773,16 +774,43 @@ function killLoops(t) {
     }
     hits.push(i);
     if (hits.length < NEED) continue;
-    // 回退到 loop 起点附近最后一个句末标点，保留完整句
+    // **密度闸门**：真正的退化复读是「紧挨着重复」——同一个 K 字指纹每隔一句就再来一次，
+    // 三次命中的跨度接近 2–3 个句子（≈ K×5）。句式对称的正常行文（同样的句型隔 10 句再出现）
+    // 跨度几百字，属于正常复现，不该砍。去掉这道闸门，1413 字的对称行文会被砍到 31 字
+    // （probe_killloops 用例 F 实测）。
+    if (i - hits[0] > K * (NEED + 2)) {
+      hits.length = 0;
+      hits.push(i);
+      continue;
+    }
+    // 回退到 loop 起点附近最后一个句末标点，保留完整句。
+    // 必须从 first（复读第一次出现处）往前找：原来从 i-1 往前找，会落在复读区间内部，
+    // 截出来的尾巴仍带着一段复读（probe_killloops 用例 G ratio 0.10 时暴露）。
     const first = hits[0];
     let cut = -1;
-    for (let j = i - 1; j >= Math.max(0, first - 200); j--) {
+    for (let j = Math.min(first, s.length - 1); j >= Math.max(0, first - 200); j--) {
       if ("。！？!?…」".includes(s[j])) {
         cut = j;
         break;
       }
     }
-    const at = cut > 80 ? cut + 1 : Math.max(80, first);
+    // 回退窗口里没有标点时（模型整段不加标点的极端情况），向前找最近的句末标点。
+    // 判定一律用「切点是不是真标点」，不再用 cut > 80 这种长度闸门 —— 那个闸门会在切点
+    // 合法但偏前时把 80 字硬切出来，结果是半句残稿（probe_killloops 用例 A/C 实测）。
+    if (cut <= 0) {
+      for (let j = first; j < s.length; j++) {
+        if ("。！？!?…".includes(s[j])) {
+          cut = j;
+          break;
+        }
+      }
+    }
+    // 有标点就在标点处断（宁可短，不留半句）；整篇一个标点都没有时退到 200 字，
+    // 不能退成 1 个字符（first=0 时 Math.max(1, first) 会只剩「他」，实测过）。
+    let at;
+    if (cut > 0) at = cut + 1;
+    else if (first > 0) at = first;
+    else at = Math.min(s.length, 200);
     return s.slice(0, at).trimEnd();
   }
   return s;
