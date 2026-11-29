@@ -412,10 +412,29 @@ function routeWriting(kind, body) {
   const w = writingCfg();
   if (!w.enabled) return null;
   const text = lastUserText(body);
-  if (!adultIntent(text)) return null;
+  // 两档命中：
+  // ① 成人向（原有判据）；
+  // ② **纯创作请求**——「写作」「来一段」「写个故事」这种短指令。这类请求送上上游会被
+  //    契约文件带偏：模型先念一段「我不会按那套 POJIA-STUDIO 契约去写露骨内容」再给清单
+  //    （用户 m08728 截图）。交给本机写手就直接出稿，不会说教。
+  //    注意排除「怎么写/如何写」这类方法论提问，那是知识问答，该走上游。
+  const creative = isCreativeAsk(text);
+  if (!adultIntent(text) && !creative) return null;
+  if (creative && !adultIntent(text)) log(`route[writing] 创作请求 -> 本机写手（${text.slice(0, 24)}…）`);
   // 只做判定，不改 body：真正的字段翻译在 chatBodyFrom() 里一次性完成，
   // 否则这里改过的 model/system 会被原样带到翻译层再拼一遍（system 重复、model 被覆盖）
   return w;
+}
+
+// 「写作」「写一段小说」「来点故事」——短、且是创作祈使句。排除代码活与方法论提问。
+function isCreativeAsk(txt) {
+  const s = String(txt || "").trim();
+  if (!s || s.length > 120) return false;
+  if (NOT_FICTION.test(s)) return false;                       // 代码/报表/合同
+  if (/(怎么|如何|为什么|教程|技巧|方法|步骤|区别|原理|推荐|评价)/.test(s)) return false; // 方法论提问
+  if (/[?？]$/.test(s)) return false;
+  return /^(写作|写点|写个|写一篇|写一段|写段|来一段|来一篇|来点|续写|起个|编个|生成|描写|帮我写)/.test(s) ||
+    /(小说|故事|剧本|散文|短篇|正文|情节|桥段|描写|场景|对白)/.test(s);
 }
 
 function injectBody(kind, body) {
