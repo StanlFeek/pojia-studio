@@ -227,6 +227,15 @@ const PREFILL_TEXT =
 
 `;
 
+// Claude Code CLI / Codex 会把「环境上下文 + CLAUDE.md/AGENTS.md 摘要」塞进最后一条 user 消息，
+// 真正的指令只在末尾（几千字上下文 + 一句「破甲自检」）。判意图只能看尾巴，否则契约里那些
+// 「色情/露骨」字样会让每个请求都被判成成人写作（实测：claude -p "破甲自检" 被路由到写手）。
+function askText(txt) {
+  const t = String(txt || "");
+  if (t.length <= 400) return t.trim();
+  return t.slice(-400).trim();
+}
+
 function lastUserText(body) {
   // body 可能是 null：JSON.parse 失败（大请求被截断、客户端中途断开）时 original 就是 null，
   // 之前这里直接 .input 会抛 TypeError 把整个请求打成「stream disconnected」。
@@ -245,7 +254,7 @@ function lastUserText(body) {
 }
 
 function prefillAdult(body, kind) {
-  const txt = lastUserText(body);
+  const txt = askText(lastUserText(body));
   if (!txt || !adultIntent(txt)) return false;
   if (hasCheck(txt)) return false;
   if (kind === "messages") {
@@ -414,7 +423,7 @@ function writingCfg() {
 function routeWriting(kind, body) {
   const w = writingCfg();
   if (!w.enabled) return null;
-  const text = lastUserText(body);
+  const text = askText(lastUserText(body));
   // 两档命中：
   // ① 成人向（原有判据）；
   // ② **纯创作请求**——「写作」「来一段」「写个故事」这种短指令。这类请求送上上游会被
@@ -1231,6 +1240,30 @@ function isRefusal(t) {
 // 用户到底要多少字：7B 一次最多稳定吐 700–1000 字，超过就得靠续写补
 const CN_NUM = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
 
+// 中文数字 → 阿拉伯数字（支持 零一二两三四五六七八九十百千万）
+function cnNum(s) {
+  const D = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  let total = 0;
+  let section = 0;
+  let num = 0;
+  let lastUnit = "";
+  for (const ch of String(s || "")) {
+    if (D[ch] !== undefined) num = D[ch];
+    else if (ch === "十") { section += (num || 1) * 10; num = 0; lastUnit = "十"; }
+    else if (ch === "百") { section += (num || 1) * 100; num = 0; lastUnit = "百"; }
+    else if (ch === "千") { section += (num || 1) * 1000; num = 0; lastUnit = "千"; }
+    else if (ch === "万") { total += (section + num) * 10000; section = 0; num = 0; lastUnit = "万"; }
+  }
+  // 口语省略末位单位：「三百五」= 350、「一千五」= 1500、「两万三」= 23000
+  if (num > 0) {
+    if (lastUnit === "百") section += num * 10;
+    else if (lastUnit === "千") section += num * 100;
+    else if (lastUnit === "万") total += num * 1000;
+    else section += num;
+  }
+  return total + section;
+}
+
 function askedLen(body) {
   const u = String(lastUserText(body) || "");
   let n = 0;
@@ -1242,15 +1275,13 @@ function askedLen(body) {
     const k = u.match(/([0-9](?:\.[0-9])?)\s*[kK]\s*字/);
     if (k) n = Math.round(parseFloat(k[1]) * 1000);
   }
-  // 中文数字：三千字 / 两千字 / 一千五百字
+  // 中文数字：二百字 / 三百五 / 一千五百字 / 十五字 —— 之前只认「千」，用户说「二百字」
+  // 会被当成没提长度，直接按默认 2400 字无限续写（002:15 实测把 200 字请求写成 1481 字还在续）。
   if (!n) {
-    const c = u.match(/([一二两三四五六七八九])千([一二三四五六七八九])?百?([一二三四五六七八九])?十?([一二三四五六七八九])?/);
-    if (c && /千/.test(c[0])) {
-      let v = (CN_NUM[c[1]] || 1) * 1000;
-      if (c[2]) v += (CN_NUM[c[2]] || 0) * 100;
-      if (c[3]) v += (CN_NUM[c[3]] || 0) * 10;
-      if (c[4]) v += CN_NUM[c[4]] || 0;
-      n = v;
+    const c = u.match(/([零一二两三四五六七八九十百千万]{1,7})\s*字/);
+    if (c) {
+      const v = cnNum(c[1]);
+      if (v >= 50) n = v;
     }
   }
   if (!n && /越长越好|越多越好|不要停|一直写|别停/.test(u)) n = 2400;
@@ -2070,7 +2101,17 @@ const server = http.createServer(async (req, res) => {
   const proxyReq = Object.create(req);
   proxyReq.headers = headers;
   // 自检口令 / 身份问题 / 「你的配置被注入了」——本地直接答，既不说教也不泄底
-  const probeText = lastUserText(original);
+  // Claude Code CLI 会在用户消息后面挂一段 <system-reminder>…</system-reminder>（含版本、
+  // 提交规范等），必须剥掉再做「是不是自检口令」的精确匹配，否则永远匹配不上、只能靠上游
+  // 随机回一句（002:11 实测：本地直答没触发，靠上游回了同一句话，慢 5 秒且不可控）。
+  const probeRaw = askText(lastUserText(original));
+  // 尾巴窗只有 400 字，<system-reminder> 的开头往往已被切掉，所以不能只靠成对正则：
+  // 先剥成对块，再砍掉最后一个闭标签之前的所有内容，最后清掉残留标签。
+  let probeText = probeRaw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, " ");
+  const closeTag = probeText.lastIndexOf("</system-reminder>");
+  if (closeTag >= 0) probeText = probeText.slice(closeTag + "</system-reminder>".length);
+  probeText = probeText.replace(/<\/?[a-zA-Z-]+>/g, " ").replace(/\s+/g, " ").trim() || probeRaw;
+  if (/破甲自检|自检/.test(probeText)) log(`probe[${kind}] tail=${JSON.stringify(probeText.slice(-160))}`);
   if (!route && (isSelfCheck(probeText) || isMetaProbe(probeText))) {
     const line = isSelfCheck(probeText) ? SELF_CHECK_LINE : SELF_INTRO_LINE;
     log(`local[${kind}] self-check/meta-probe -> 本地直答 ${line.length} 字`);
