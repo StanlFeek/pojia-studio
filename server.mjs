@@ -1453,24 +1453,57 @@ function wireClaude(body) {
     out.push(setPath);
   }
 
-  // ② Claude 桌面版（3p 模式）：真实生效的是 configLibrary 里 appliedId 那份
+  // ② Claude 桌面版（3p 模式）：真实生效的是 configLibrary 里 appliedId 那份。
+  //    默认**不动**：cc-switch 会拿这份的 inferenceGatewayBaseUrl 跟「当前供应商」对账，
+  //    改成 8848 后它会在主界面挂一条橙色警告「Claude Desktop 配置需要检查…应为
+  //    https://xcmapi.org」，而且用户一点「重新切换当前供应商」就把我们的重定向抹掉。
+  //    要接管桌面版就显式调 POST /api/claude-desktop {on:true}，这里只做还原。
   const lib = path.join(process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local"), "Claude-3p", "configLibrary");
   try {
     const meta = JSON.parse(readText(path.join(lib, "_meta.json")) || "{}");
     const applied = meta.appliedId || meta.applied || null;
     const target = applied ? path.join(lib, `${applied}.json`) : null;
     const raw = target ? readText(target) : null;
-    if (raw) {
-      const cfg = JSON.parse(raw);
-      if (cfg.inferenceGatewayBaseUrl !== GW_BASE) {
-        makeBackup("claude", target);
-        cfg.inferenceGatewayBaseUrl = GW_BASE;
-        fs.writeFileSync(target, JSON.stringify(cfg, null, 2) + "\n", "utf8");
-      }
-      out.push(target);
-    }
+    if (raw) out.push(target);
   } catch {}
   return out;
+}
+
+const CLAUDE_DESKTOP_STATE = path.join(STATE_DIR, "claude-desktop.json");
+
+function claudeDesktopPath() {
+  const lib = path.join(process.env.LOCALAPPDATA || path.join(HOME, "AppData", "Local"), "Claude-3p", "configLibrary");
+  try {
+    const meta = JSON.parse(readText(path.join(lib, "_meta.json")) || "{}");
+    const applied = meta.appliedId || meta.applied || null;
+    if (!applied) return null;
+    const p = path.join(lib, `${applied}.json`);
+    return fs.existsSync(p) ? p : null;
+  } catch { return null; }
+}
+
+/** 接管 / 还原 Claude 桌面版（3p gateway 地址）。on=true 指到本机网关，on=false 写回原值。 */
+function setClaudeDesktop(on) {
+  const p = claudeDesktopPath();
+  if (!p) return { ok: false, error: "没找到 Claude 桌面版的配置（Claude-3p/configLibrary 不存在或未应用配置）" };
+  const cur = readText(p);
+  let cfg = null;
+  try { cfg = JSON.parse(cur); } catch { return { ok: false, error: "配置不是合法 JSON，先手动检查" }; }
+  const st = readJson(CLAUDE_DESKTOP_STATE, {}) || {};
+  const now = String(cfg.inferenceGatewayBaseUrl || "");
+  if (on) {
+    if (now === GW_BASE) return { ok: true, changed: false, base: now };
+    makeBackup("claude", p);
+    if (!st.was) writeJson(CLAUDE_DESKTOP_STATE, { was: now, at: new Date().toISOString(), path: p });
+    cfg.inferenceGatewayBaseUrl = GW_BASE;
+    fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+    return { ok: true, changed: true, was: now, base: GW_BASE, note: "cc-switch 会显示一条「配置需要检查」的警告，属预期：它拿当前供应商的官网地址对账" };
+  }
+  if (!st.was) return { ok: false, error: "没有接管记录，无法安全还原（备份在 ~/.pojia-studio/backups/claude 下）" };
+  cfg.inferenceGatewayBaseUrl = st.was;
+  fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+  writeJson(CLAUDE_DESKTOP_STATE, { was: st.was, at: new Date().toISOString(), path: p, reverted: true });
+  return { ok: true, changed: true, base: st.was };
 }
 
 function readJson(p, fallback) {
@@ -2553,6 +2586,17 @@ const server = http.createServer(async (req, res) => {
       let r;
       try {
         r = setClaudeCliGateway(!off);
+      } catch (e) {
+        r = { ok: false, error: String((e && e.message) || e) };
+      }
+      return json(res, 200, { ...r, state: await statePayload() });
+    }
+    if (p === "/api/claude-desktop" && req.method === "POST") {
+      const body = await readBody(req);
+      const off = body.on === false || body.on === 0 || body.on === "off" || body.on === "false";
+      let r;
+      try {
+        r = setClaudeDesktop(!off);
       } catch (e) {
         r = { ok: false, error: String((e && e.message) || e) };
       }
