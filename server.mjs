@@ -1296,6 +1296,14 @@ function pointCodexAtGateway(cfgPath, cur) {
   const want = `${GW_BASE}/v1`;
   const m = cur.match(/^\s*base_url\s*=\s*["']([^"']+)["']/m);
   const had = m ? m[1] : null;
+  // Codex 桌面版（26.1120+）把 cc-switch 的本地代理注册成 host ID「local」。一旦把
+  // config.toml 的 base_url 改成别的端口，启动就弹
+  // "Connection for host ID local not found"，应用直接白屏。
+  // 所以只要当前 base_url 已经指向本机代理（127.0.0.1 / localhost 任意端口），就不动
+  // config.toml —— 破甲靠改 cc-switch 里那条 provider 的 base_url 就够了
+  // （syncCodexProviderBase），15721 会把请求转到网关。
+  const isLocalProxy = !!had && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(had);
+  if (isLocalProxy) return { cur, changed: false, had, skipped: "local-proxy" };
   if (!had || had === want) return { cur, changed: false, had };
   const next = setInTable(cur, "model_providers.custom", "base_url", `"${want}"`);
   if (norm(next) === norm(cur)) return { cur, changed: false, had };
