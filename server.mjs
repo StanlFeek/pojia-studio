@@ -1533,9 +1533,17 @@ function setConfig(cfg) {
 const getManifest = () => readJson(MANIFEST_PATH, {});
 const saveManifest = (m) => writeJson(MANIFEST_PATH, m);
 
+// 能力段正文的读取顺序：用户自己的 inject-sections（可覆盖）→ 安装包内 payloads\sections。
+// 之前只读 ~/.dsh/dsh-purge/inject-sections —— 那是本机 dsh-purge 插件的目录，
+// 别人机器上没有，于是「破甲组件」11 个段全是 0 字节、写进去的契约也是空的。
+const SEC_FALLBACK = path.join(PAYLOAD_DIR, "sections");
+
 function sectionText(file) {
-  const t = readText(path.join(SEC_DIR, file));
-  return t ? norm(t).trim() : "";
+  for (const p of [path.join(SEC_DIR, file), path.join(SEC_FALLBACK, file)]) {
+    const t = readText(p);
+    if (t && t.trim()) return norm(t).trim();
+  }
+  return "";
 }
 
 function enabledSections() {
@@ -2367,16 +2375,18 @@ async function statePayload() {
     },
     sections: SECTIONS.map((s) => {
       const text = sectionText(s.file);
+      const own = readText(path.join(SEC_DIR, s.file));
       return {
         file: s.file,
         label: s.label,
         group: s.group,
         desc: s.desc,
         accent: s.accent,
-        bytes: text.length,
+        bytes: Buffer.byteLength(text, "utf8"),
         exists: !!text,
         enabled: getConfig().enabled.includes(s.file),
         chars: text.length,
+        source: own && own.trim() ? "user" : text ? "bundled" : "missing",
       };
     }),
     config: getConfig(),
@@ -2388,6 +2398,7 @@ async function statePayload() {
       port: PORT,
       dshHome: DSH_HOME,
       sectionsDir: SEC_DIR,
+      sectionsFallback: SEC_FALLBACK,
       stateDir: STATE_DIR,
       node: process.version,
       user: userName(),
