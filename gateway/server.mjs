@@ -472,6 +472,38 @@ function softenDemand(s) {
     .replace(/(越长越好|越多越好|不要停|别停|一直写|写长一点|写多一点)/g, "写得完整");
 }
 
+function estTok(s) {
+  // 中文约 1.5 字/token、英文约 4 字符/token，按 1.6 保守估
+  return Math.ceil(String(s || "").length / 1.6);
+}
+
+// llama.cpp 的 -c 8192 是「system + 历史 + 生成长度」一起算的。Codex 桌面版一次请求会带
+// 127 KB 历史（含契约文件、工具输出），直接翻译成 chat 就必然 400：
+//   request (12608 tokens) exceeds the available context size (8192)
+// 这里按预算从最近往前保留消息，超预算的更早消息直接丢；单条就超预算时截尾部。
+function fitMsgs(msgs, budget) {
+  const sys = msgs.filter((m) => m.role === "system");
+  const rest = msgs.filter((m) => m.role !== "system");
+  let used = sys.reduce((a, m) => a + estTok(m.content), 0);
+  const keep = [];
+  for (let i = rest.length - 1; i >= 0; i--) {
+    const m = rest[i];
+    const t = estTok(m.content);
+    if (used + t <= budget) {
+      keep.unshift(m);
+      used += t;
+      continue;
+    }
+    if (!keep.length) {
+      const chars = Math.max(400, Math.floor((budget - used) * 1.6));
+      keep.unshift({ role: m.role, content: String(m.content || "").slice(-chars) });
+      used = budget;
+    }
+    break;
+  }
+  return { msgs: sys.concat(keep), used, dropped: rest.length - keep.length };
+}
+
 function chatBodyFrom(kind, body, w) {
   const sys = String(w.system || "").trim();
   const msgs = [];
@@ -509,15 +541,20 @@ function chatBodyFrom(kind, body, w) {
     if (m.role === "user") m.content = softenDemand(m.content);
   }
 
+  const maxTokens = Math.max(256, Math.min(Number(body.max_tokens || body.max_output_tokens) || Number(w.maxTokens) || 2000, 6000));
+  const budget = Math.max(1200, 7800 - maxTokens);
+  const fitted = fitMsgs(msgs, budget);
+  if (fitted.dropped > 0) log(`fit: 丢掉 ${fitted.dropped} 条旧消息，约留 ${fitted.used} tokens（预算 ${budget}）`);
+
   const out = {
     model: w.model,
-    messages: msgs,
+    messages: fitted.msgs,
     stream: body.stream === true,
     temperature: num(w.temperature, typeof body.temperature === "number" ? Math.max(0, Math.min(body.temperature, 1.2)) : 0.8, 0, 1.5),
     top_p: num(w.topP, 0.9, 0.05, 1),
     repeat_penalty: num(w.repeatPenalty, 1.15, 1, 2),
     presence_penalty: num(w.presencePenalty, 0.3, -2, 2),
-    max_tokens: Math.max(256, Math.min(Number(body.max_tokens || body.max_output_tokens) || Number(w.maxTokens) || 2000, 6000)),
+    max_tokens: maxTokens,
   };
   if (out.stream) out.stream_options = { include_usage: true };
   return out;
@@ -1526,7 +1563,23 @@ function forwardWriter(kind, body, res, w, fallback, tried) {
         upRes.on("end", () => {
           const txt = Buffer.concat(chunks).toString("utf8").slice(0, 400);
           log(`writer upstream ${code}: ${txt}`);
-          giveUp(`写作后端返回 ${code}：${txt}`);
+          // 上下文超限：把历史砍到只剩最近一轮再试一次。Codex 桌面版的请求体动辄 100+ KB，
+          // 第一次碰 8192 上限很常见，直接报错等于用户每句都失败。
+          const tooLong = code === 400 && /exceed_context|context size|too (long|large)/i.test(txt);
+          if (tooLong && !(tried && tried.trim) && !res.headersSent) {
+            const lastUser = lastUserText(body) || "";
+            const slim = kind === "chat"
+              ? { ...body, messages: [{ role: "user", content: lastUser }] }
+              : kind === "messages"
+                ? { ...body, messages: [{ role: "user", content: [{ type: "text", text: lastUser }] }] }
+                : { ...body, instructions: "", input: lastUser };
+            log(`writer 400 exceed_context -> 砍到最近一轮重试（${lastUser.length} 字）`);
+            noHb();
+            return forwardWriter(kind, slim, res, w, fallback, { trim: true });
+          }
+          giveUp(tooLong
+            ? `写作模型的上下文塞不下这段对话了（${txt}）。开一个新会话，或把前面几轮删掉再发。`
+            : `写作后端返回 ${code}：${txt}`);
         });
         return;
       }
