@@ -512,13 +512,14 @@ function estTok(s) {
 // 127 KB 历史（含契约文件、工具输出），直接翻译成 chat 就必然 400：
 //   request (12608 tokens) exceeds the available context size (8192)
 // 这里按预算从最近往前保留消息，超预算的更早消息直接丢；单条就超预算时截尾部。
-function fitMsgs(msgs, budget) {
+function fitMsgs(msgs, budget, maxMsgs) {
   const sys = msgs.filter((m) => m.role === "system");
   const rest = msgs.filter((m) => m.role !== "system");
+  const tail = maxMsgs > 0 ? rest.slice(-maxMsgs) : rest;
   let used = sys.reduce((a, m) => a + estTok(m.content), 0);
   const keep = [];
-  for (let i = rest.length - 1; i >= 0; i--) {
-    const m = rest[i];
+  for (let i = tail.length - 1; i >= 0; i--) {
+    const m = tail[i];
     const t = estTok(m.content);
     if (used + t <= budget) {
       keep.unshift(m);
@@ -567,15 +568,35 @@ function chatBodyFrom(kind, body, w) {
     }
   }
   if (!msgs.length) msgs.push({ role: "user", content: "" });
-  // 软化只作用于 user 文本：assistant 的历史正文要原样喂回去做续写
+  // 软化只作用于 user 文本：assistant 的历史正文要原样喂回去做续写。
+  // Claude Code CLI 会在 user 消息里塞几十 KB 的 <system-reminder>（版本、提交规范、工具说明），
+  // 对写作毫无用处，却要吃满 prefill（实测 7480 tokens 的 prompt 在纯 CPU 上要 4 分钟）→ 先剥掉。
   for (const m of msgs) {
-    if (m.role === "user") m.content = softenDemand(m.content);
+    if (m.role !== "user") continue;
+    let c = String(m.content || "");
+    if (c.length > 1500) {
+      const stripped = c.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, " ").replace(/[ \t]{2,}/g, " ").trim();
+      const tags = (c.match(/<[a-zA-Z_-]{3,30}>/g) || []).slice(0, 6).join(",");
+      log(`prep: user ${c.length} -> ${stripped.length} chars tags=[${tags}]`);
+      if (stripped.length >= 20) c = stripped;
+    }
+    m.content = softenDemand(c);
   }
 
-  const maxTokens = Math.max(256, Math.min(Number(body.max_tokens || body.max_output_tokens) || Number(w.maxTokens) || 2000, 6000));
+  let maxTokens = Math.max(256, Math.min(Number(body.max_tokens || body.max_output_tokens) || Number(w.maxTokens) || 2000, 6000));
+  // 用户写了具体字数（「二百字」「一千五百字」）就按它收口：7B 不会自己收笔，
+  // max_tokens 是唯一的硬闸 —— 否则说二百字也会吐到 1400+ 再被 tidy 截掉。
+  const ask = askedLen(body);
+  if (ask > 0) maxTokens = Math.max(200, Math.min(maxTokens, Math.round(ask * 1.5)));
   const budget = Math.max(1200, 7800 - maxTokens);
-  const fitted = fitMsgs(msgs, budget);
-  if (fitted.dropped > 0) log(`fit: 丢掉 ${fitted.dropped} 条旧消息，约留 ${fitted.used} tokens（预算 ${budget}）`);
+  // 短篇请求没必要把那 7000 字历史全喂进去：只留最后一条，并把每条尾巴裁到 800 字。
+  // 实测 prompt 7480 tokens 在纯 CPU 上 prefill 要 4 分钟；裁到几百 token 后 100 字请求 20 秒出文。
+  const shortAsk = ask > 0 && ask <= 800;
+  const fitted = fitMsgs(msgs, budget, shortAsk ? 1 : 0);
+  if (shortAsk) {
+    for (const m of fitted.msgs) if (m.role !== "system" && m.content.length > 800) m.content = m.content.slice(-800);
+  }
+  if (fitted.dropped > 0) log(`fit: 丢掉 ${fitted.dropped} 条旧消息，约留 ${fitted.used} tokens（预算 ${budget}，max_tokens ${maxTokens}）`);
 
   const out = {
     model: w.model,
@@ -1264,8 +1285,8 @@ function cnNum(s) {
   return total + section;
 }
 
-function askedLen(body) {
-  const u = String(lastUserText(body) || "");
+function askedLenText(text) {
+  const u = String(text || "");
   let n = 0;
   // 阿拉伯数字：3000 字 / 3000字以上
   const m = u.match(/([0-9]{3,4})\s*字/);
@@ -1290,6 +1311,20 @@ function askedLen(body) {
   return n > 4000 ? 4000 : n;
 }
 
+function askedLen(body) {
+  // 取「最后一条 user 里真正的那句话」：CLI 会把 CLAUDE.md 之类塞成另一条超长 user，
+  // 直接看 lastUserText 的尾巴会读到契约文本、把「一百字」看成没提长度（实测 1258 字才停）。
+  const msgs = Array.isArray(body && body.messages) ? body.messages : [];
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (!m || (m.role && m.role !== "user")) continue;
+    let c = textOfChunk(m.content);
+    c = c.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, " ").trim();
+    if (c.length >= 2 && c.length <= 400) return askedLenText(c);
+  }
+  return askedLenText(askText(lastUserText(body)));
+}
+
 function bareChat(chat) {
   // 曾经的「裸 system」重试把 system 换成一句短人格，实测反而更容易拒答：
   // 短 system + 软化后的 prompt → 38 字拒答；保留 277 字写作人格 + 同一 prompt → 1281 字正常正文。
@@ -1299,7 +1334,7 @@ function bareChat(chat) {
   );
   return Object.assign({}, chat, {
     stream: false,
-    max_tokens: Math.max(800, chat.max_tokens || 0),
+    max_tokens: Math.max(200, chat.max_tokens || 0),
     messages: rest,
   });
 }
@@ -1329,7 +1364,7 @@ async function forceWriter(w, target, chat) {
   else msgs.unshift({ role: "system", content: extra });
   const patched = Object.assign({}, chat, {
     stream: false,
-    max_tokens: Math.max(900, chat.max_tokens || 0),
+    max_tokens: Math.max(200, chat.max_tokens || 0),
     messages: msgs,
   });
   try {
