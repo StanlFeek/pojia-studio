@@ -39,8 +39,8 @@
 #define IDI_APP       101
 #define APP_TITLE     "POJIA STUDIO"
 #define APP_ID        "POJIA-STUDIO"
-#define APP_VER "1.3.11"
-#define APP_BUILD 62
+#define APP_VER "1.3.12"
+#define APP_BUILD 63
 #define APP_PUB       "StanlFeek"
 #define APP_URL       "https://github.com/StanlFeek/pojia-studio"
 #define GROUP_ID      "1053023889"
@@ -267,14 +267,21 @@ static void init_paths()
     if (installed) {
         joinp(g_appDir, sizeof(g_appDir), g_installDir, "app");
     } else {
+        /* app 目录：默认解到 %LOCALAPPDATA%\POJIA-STUDIO\app。
+           以前优先 exe 同级，结果从桌面双击运行时会在桌面上解出 app\（runtime\、
+           public\、payloads\ 全在那儿），桌面被塞一堆目录。只有放了 portable.flag
+           的免安装版（或 state 目录不可写）才解到 exe 旁边。 */
+        char flag[MAX_PATH];
+        joinp(flag, sizeof(flag), g_exeDir, "portable.flag");
         char probe[MAX_PATH];
         joinp(probe, sizeof(probe), g_exeDir, ".wtest");
         bool portable_ok = false;
         HANDLE h = CreateFileA(probe, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
         if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); DeleteFileA(probe); portable_ok = true; }
-        if (portable_ok) joinp(g_appDir, sizeof(g_appDir), g_exeDir, "app");
-        else snprintf(g_appDir, sizeof(g_appDir), "%s\\app", g_stateDir);
-        if (!portable_ok) wvlog("exe 目录不可写，app 落到 %s", u8(g_appDir));
+        if (file_exists(flag) && portable_ok) joinp(g_appDir, sizeof(g_appDir), g_exeDir, "app");
+        else if (probe_writable_dir(g_stateDir)) snprintf(g_appDir, sizeof(g_appDir), "%s\\app", g_stateDir);
+        else joinp(g_appDir, sizeof(g_appDir), g_exeDir, "app");
+        wvlog("app dir = %s (portable.flag=%d exe_ok=%d)", u8(g_appDir), (int)file_exists(flag), (int)portable_ok);
     }
 }
 
@@ -814,6 +821,7 @@ struct WebMsgHandler : public ICoreWebView2WebMessageReceivedEventHandler {
             if (wcscmp(m, L"\"pojia-drag\"") == 0) drag_begin(hwnd);
             else if (wcscmp(m, L"\"pojia-max\"") == 0)  toggle_maximize(hwnd);
             else if (wcscmp(m, L"\"pojia-min\"") == 0)  ShowWindow(hwnd, SW_MINIMIZE);
+            else if (wcscmp(m, L"\"pojia-close\"") == 0) PostMessageW(hwnd, WM_CLOSE, 0, 0);
             CoTaskMemFree(m);
         }
         return S_OK;

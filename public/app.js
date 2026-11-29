@@ -908,16 +908,34 @@ function bind() {
     restoreIds(detectedIds());
   });
 
-  // 窗口控制（服务端调 Win32，对当前承载本页的浏览器窗口生效）
+  // 窗口控制：在原生宿主（WebView2）里直接给 host.cpp 发 postMessage，宿主收到就动窗口；
+  // 只有用浏览器打开 127.0.0.1:7799 时才退回服务端 Win32 接口 / 浏览器自关闭。
+  const hostMsg = (m) => {
+    try {
+      if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+        window.chrome.webview.postMessage(m);
+        return true;
+      }
+    } catch (e) { /* 非 WebView2 */ }
+    return false;
+  };
   const winCtl = async (action, btn) => {
     if (btn) btn.classList.add("busy");
     try {
+      if (hostMsg("pojia-" + (action === "maximize" ? "max" : action === "minimize" ? "min" : "close"))) {
+        if (action === "maximize") {
+          const svg = $("#wc-max svg use");
+          if (svg) svg.setAttribute("href", state.maximized ? "#i-win-restore" : "#i-win-max");
+          state.maximized = !state.maximized;
+        }
+        return;
+      }
       if (action === "close") {
         const r = await api("/api/window", { action }).catch(() => ({ ok: false }));
         if (r && r.ok) return;
         window.open("", "_self");
         window.close();
-        toast("浏览器不允许脚本关窗，用 Ctrl+W 关掉这个标签页", "err");
+        toast("这个页面跑在浏览器里，脚本关不掉标签页，按 Ctrl+W", "err");
         return;
       }
       const r = await api("/api/window", { action });
