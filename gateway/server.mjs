@@ -827,10 +827,17 @@ function makeTidy() {
   const loopHit = (sent) => {
     // 长文放宽指纹长度：短篇里 16 字重复就是复读，长文里 16 字重复是行文习惯（实测会误杀正文）
     const K = ctx.length > 1600 ? 24 : 16;
+    let total = 0;
+    let hit = 0;
     for (let i = 0; i + K <= sent.length; i++) {
-      if (emitSet.has(sent.slice(i, i + K))) return true;
+      total++;
+      if (emitSet.has(sent.slice(i, i + K))) hit++;
     }
-    return false;
+    if (!total) return false;
+    // **整句覆盖率闸门**：只命中一两个窗口不算复读（对称句式、场景重复用词都会命中），
+    // 要求大部分窗口都命中才判死循环。短句（≤4 个窗口）必须全中 —— 短句全中就是原句复读。
+    // 原来「任意一个 16 字窗口命中就 stopped=true」，会把还在写的正文整段掐断。
+    return total <= 4 ? hit === total : hit >= total * 0.7;
   };
   const markEmit = (sent) => {
     // 两种长度都存：短篇用 16 字判复读，长文用 24 字判复读（只存 16 字会让长文的 24 字判定永远不命中）
