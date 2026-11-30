@@ -55,6 +55,15 @@ $stageBytes = (Get-ChildItem $stage -Recurse -File | Measure-Object -Property Le
 Write-Host ("  暂存总大小 {0:N1} MB" -f ($stageBytes / 1MB))
 $defBytes = "-DPOJIA_INSTALL_BYTES=" + [string]([int64]$stageBytes)
 
+# ---------- 1.5 托盘常驻程序 ----------
+# 打进 CAB：解包后位于 app 目录根部，开机自启改成只起它，由它按需拉起网关/面板/cc-switch
+Say "编译托盘程序"
+& g++ -std=c++17 -O2 -s -static -static-libgcc -static-libstdc++ -municode -mwindows -finput-charset=UTF-8 `
+      -o (Join-Path $stage "tray.exe") (Join-Path $c "tray.cpp") `
+      -lws2_32 -lshell32 -luser32 -lgdi32 -lole32 -liphlpapi
+if ($LASTEXITCODE -ne 0) { throw "g++ 编译（托盘）失败" }
+Write-Host ("  tray.exe {0:N0} B" -f (Get-Item (Join-Path $stage "tray.exe")).Length)
+
 # ---------- 2. CAB ----------
 $cab = Join-Path $c "payload.cab"
 if (-not $SkipCab) {
